@@ -1,0 +1,89 @@
+# My5AxisCAM v2.6 — 4/5-Axis CAM Addon for FreeCAD
+
+A portable 4-axis and 5-axis CAM addon and real-time stock simulator for **FreeCAD 26.3+**. Built for hobby and prosumer non-TCP / non-RTCP machines (such as **grblHAL / Flexi-HAL**) where inverse kinematics are calculated directly in the generated G-code—no external `pip` packages or custom commercial post-processor required.
+
+> **Important Notice (Scope & Testing Status):** This addon is shared as-is and was built specifically for the machine setups it targets (**non-TCP / non-RTCP right-hand 5-Axis `A/C` and 4-Axis `A`/`B` setups**, such as grblHAL / Flexi-HAL). **Post-processing has not been fully tested across controllers or post-processors yet.** Always inspect your posted G-code, verify toolpaths in **5X Sim** (including loading the posted `.nc` file), and run an air-cut before machining real material.
+
+> Only tested on linux with AppImage, should work the same on other platforms but I make no promises. 
+
+> Code in repo may change without notice every 5 seconds because that's why, you will only notice by UI changing or checking changelog or this readme version naming.
+
+
+---
+
+## Installation
+
+Extract the files into `My5AxisCAM` folder into your FreeCAD `Mod/` directory and restart FreeCAD:
+
+- **Linux:** `~/.local/share/FreeCAD/Mod/My5AxisCAM/` *(or `~/.local/share/FreeCAD/<version>/Mod/My5AxisCAM/`)*
+- **Windows:** Best guess: `%APPDATA%\FreeCAD\Mod\My5AxisCAM\`
+- **macOS:** Best guess: `~/Library/Application Support/FreeCAD/Mod/My5AxisCAM/`
+
+
+Once installed, a **My 5-Axis CAM** toolbar appears automatically inside FreeCAD's built-in **CAM** workbench (you can also switch to the standalone **My 5-Axis CAM** workbench).
+
+---
+
+## Quick Start (5 Steps)
+
+1. **Create a FreeCAD CAM Job** with your part model, stock (rectangular box or cylindrical blank), and tool controllers.
+2. **Place Part `0, 0, 0`** at your rotary pivot intersection (or enter your machine's **Pivot Length** inside each operation).
+3. **Select one or more faces** (or edges for 3+2 Deburr/Engrave) on your part in the 3D view.
+4. **Click a tool on the My 5-Axis CAM toolbar**, tweak settings in the floating editor, and click **Apply** to inspect the toolpath live while orbiting the viewport.
+5. **Click `5X Sim`** to watch material removal in real time, check for rapid crashes, and run **Inspect Gouge / Stock** before cutting metal.
+
+---
+
+## Tools Included
+
+| Button | Best For |
+| :--- | :--- |
+| **5X Picker** | Guided strategy picker if you aren't sure which 4/5-axis tool fits your selected faces. |
+| **5X Swarf** | Side-wall (flank) milling of flat, tapered, and ruled curved walls with a flat endmill. |
+| **3+2 Pos** | Tilting angled faces, holes, slots, or edges flat to run FreeCAD's standard 2.5D operations. |
+| **5X Surf (Exp)** | Point-milling compound-curved 3D surfaces, fillets, and twisted impeller blades with a ball-nose endmill. |
+| **5X Sim** | Real-time 4/5-axis material removal simulator with rapid-crash detection and CAD gouge heatmap. |
+
+
+
+### 5X Swarf — Side-Wall Milling
+- Cuts flat, tapered, and smoothly curved walls using the side of an endmill.
+- Supports **Single Finish**, **Radial Peel** (auto-detecting outer stock thickness), and **Axial Stepdown** (top-to-bottom ramped passes).
+- Automatically chains tangent walls (including filleted corners), keeps flat walls as clean straight moves, lifts the cutter clear of joined floors/hubs, and warns if a selected face is too doubly-curved for flank milling.
+
+### 3+2 Pos — Multi-Plane Indexed Milling
+- Tilts angled faces flat so you can use FreeCAD's native **Pocket**, **Profile**, **MillFace**, **Adaptive**, **Helix**, **Slot**, **Drilling**, **Thread Milling**, **Deburr**, and **Engrave** operations.
+- Automatically groups multiple selected faces by plane angle, carries cutting settings from Plane 1 to Planes 2..N, detects blind-hole axes and slot walls, and adjusts rotated cutting depths and safe retract heights.
+- Previews toolpaths live directly on angled faces while editing, with **Polar Pattern** around the rotary axis and direct double-click editing from the Job tree.
+
+### 5X Surf (Exp) — 3D Ball-Nose Surfacing
+- Point-mills compound curves, sculpted crowns, and impeller blades with a **Ball-Nose** endmill using **Surface Flowlines**, **Stitched Plane Slices** (bridging multi-face seams and fillets), or optional **OpenCamLib Drop-Cutter**.
+- Includes **Multi-Pass 3D Roughing** (stepping outward along collision-free tool axes with box or cylindrical stock air-cut trimming), **Polar Pattern**, and a live **Porcupine Tool-Axis Preview** right in the 3D view.
+- Automatically protects adjacent faces at root fillets, checks cutter shanks against all solids in `Job.Model`, and smoothly ramps tool tilt away from neighboring walls and blades.
+
+
+
+
+### 5X Sim — Real-Time Stock Simulator
+- Simulates both your active FreeCAD CAM Job and posted `.nc` / `.gcode` files across 4-axis and 5-axis motion (including ball/flat endmills, canned drilling cycles, and rectangular or cylindrical stock).
+- Lets you jump to the start of any operation, isolate a single operation against fresh stock, or scrub smoothly through the timeline while keeping the spindle locked vertical on screen.
+- Includes **Inspect Gouge / Stock** to compare the carved stock directly against your CAD model with a live **Red (Gouge) / Green (On-Spec) / Blue (Stock Left)** heatmap and millimeter measurements.
+
+
+---
+
+## Machine Setup & Pre-Cut Safety Checklist
+
+- **Supported Machine Modes:** Choose **5-Axis (`A` around X + `C` around Z)**, **4-Axis Around X (`A` only)**, or **4-Axis Around Y (`B` only)** inside each operation. Unused rotary axis letters are omitted from G-code.
+- **Rotation Convention:** Right-hand rule (`RotX(+A) * RotZ(+C)` in 5-axis; `RotX(+A)` or `RotY(+B)` in 4-axis). Confirm your controller's positive rotary directions match before cutting.
+- **Origin & Pivot Length:** Reference Part `(0, 0, 0)` to your rotary pivot intersection, or enter your measured **Pivot Length** consistently across all operations.
+- **Check Warnings & Simulate:** Confirm a **Ball-Nose** tool is assigned for **5X Surf (Exp)**, review any Report View warnings, run **5X Sim** (or simulate your posted `.nc` file), and always perform an air-cut first.
+
+---
+
+For the full version-by-version engineering history and technical details, see [CHANGELOG.md](CHANGELOG.md).
+
+
+## License
+
+Copyright (C) 2026 Eridict. Licensed under the [GNU Lesser General Public License v2.1 (LGPL-2.1)](LICENSE).

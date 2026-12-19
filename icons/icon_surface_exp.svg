@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="4" y="4" width="56" height="56" rx="10" fill="#1e293b" stroke="#f59e0b" stroke-width="2.5"/>
+  <path d="M12 44 Q24 26 36 38 T54 28" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+  <path d="M12 51 Q24 33 36 45 T54 35" fill="none" stroke="#0284c7" stroke-width="2" stroke-linecap="round"/>
+  <line x1="24" y1="10" x2="33" y2="33" stroke="#f8fafc" stroke-width="4.5" stroke-linecap="round"/>
+  <circle cx="34" cy="35" r="4.5" fill="#f59e0b"/>
+  <text x="48" y="18" font-family="sans-serif" font-size="9" font-weight="bold" fill="#fbbf24" text-anchor="middle">EXP</text>
+</svg>
