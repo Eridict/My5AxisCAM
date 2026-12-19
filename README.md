@@ -43,6 +43,7 @@ Once installed, a **My 5-Axis CAM** toolbar appears automatically inside FreeCAD
 | **3+2 Pos** | Tilting angled faces, holes, slots, or edges flat to run FreeCAD's standard 2.5D operations. |
 | **5X Surf (Exp)** | Point-milling compound-curved 3D surfaces, fillets, and twisted impeller blades with a ball-nose endmill. |
 | **5X Sim** | Real-time 4/5-axis material removal simulator with rapid-crash detection and CAD gouge heatmap. |
+<img width="1176" height="822" alt="Screenshot from 2026-12-19 09-42-22" src="https://github.com/user-attachments/assets/a47a7a4c-61bc-4a6e-a5cb-a3df96441a2a" />
 
 
 
@@ -61,13 +62,16 @@ Once installed, a **My 5-Axis CAM** toolbar appears automatically inside FreeCAD
 - Includes **Multi-Pass 3D Roughing** (stepping outward along collision-free tool axes with box or cylindrical stock air-cut trimming), **Polar Pattern**, and a live **Porcupine Tool-Axis Preview** right in the 3D view.
 - Automatically protects adjacent faces at root fillets, checks cutter shanks against all solids in `Job.Model`, and smoothly ramps tool tilt away from neighboring walls and blades.
 
-
+https://github.com/user-attachments/assets/7e7c99f8-2173-415f-9f49-ce767d85f1ee
 
 
 ### 5X Sim — Real-Time Stock Simulator
 - Simulates both your active FreeCAD CAM Job and posted `.nc` / `.gcode` files across 4-axis and 5-axis motion (including ball/flat endmills, canned drilling cycles, and rectangular or cylindrical stock).
 - Lets you jump to the start of any operation, isolate a single operation against fresh stock, or scrub smoothly through the timeline while keeping the spindle locked vertical on screen.
 - Includes **Inspect Gouge / Stock** to compare the carved stock directly against your CAD model with a live **Red (Gouge) / Green (On-Spec) / Blue (Stock Left)** heatmap and millimeter measurements.
+
+<img width="1433" height="803" alt="Screenshot from 2026-12-19 09-09-41" src="https://github.com/user-attachments/assets/1e37b588-0139-42ca-9e7e-7684abc35d12" />
+<img width="1078" height="793" alt="Screenshot from 2026-12-19 09-12-20" src="https://github.com/user-attachments/assets/57cdfa16-3dc3-4974-8ee0-d003e6b9006d" />
 
 
 ---
