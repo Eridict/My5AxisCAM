@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6 [EXPERIMENTAL] Continuous 4/5-Axis Ball-Nose Surfacer for Compound Curves & Fan Blades.
+"""My5AxisCAM v2.6.1 [EXPERIMENTAL] Continuous 4/5-Axis Ball-Nose Surfacer for Compound Curves & Fan Blades.
 
 Supports three point-generation engines feeding one unified 5-axis ball-center -> tilted-tip pipeline:
  1. DirectUVFlowline — Zero-dependency B-Rep UV flowlines (handles twisted/cupped/undercut blades).
@@ -1713,6 +1713,98 @@ def _generate_stitched_plane_slice_passes(targets, obj, tool_rad, stock_allowanc
     )
     return all_passes
 
+def _capture_viewport_spindle_axis():
+    """Return unit world (vx, vy, vz) pointing from the part toward the active 3D viewport camera."""
+    if not (App is not None and App.GuiUp and Gui is not None):
+        return (0.0, 0.0, 1.0)
+    try:
+        view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
+        if view is None:
+            return (0.0, 0.0, 1.0)
+        if hasattr(view, "getViewDirection"):
+            vdir = view.getViewDirection()
+            vx, vy, vz = -float(vdir.x), -float(vdir.y), -float(vdir.z)
+            l = math.sqrt(vx * vx + vy * vy + vz * vz)
+            if l > 1e-6:
+                return (vx / l, vy / l, vz / l)
+        if hasattr(view, "getCameraNode"):
+            cam = view.getCameraNode()
+            q = cam.orientation.getValue().getValue()
+            rot = App.Rotation(q[0], q[1], q[2], q[3])
+            z_cam = rot.multVec(App.Vector(0.0, 0.0, 1.0))
+            return kinematics._v_norm((float(z_cam.x), float(z_cam.y), float(z_cam.z)))
+    except Exception:
+        pass
+    return (0.0, 0.0, 1.0)
+
+
+def compute_camera_blended_axis(
+    surf_normal,
+    v_base,
+    cam_axis,
+    blend=1.0,
+    min_normal_dot=0.20,
+    machine_mode="5Axis_AC",
+):
+    """Blend nominal surface tool axis toward a captured camera axis with a cutting-hemisphere guard.
+
+    - blend = 1.0: holds cam_axis as a calm fixed start angle (auto-avoidance tilts only where needed).
+    - 0.0 < blend < 1.0: slerps smoothly from v_base (LeadTilt) toward cam_axis.
+    - Guardrail: if the surface wraps past ~78 deg from the blended axis (v . n < min_normal_dot),
+      smoothly slerps back toward surf_normal so the cutter shank never dives into the cut surface.
+    """
+    n_u = kinematics._v_norm(kinematics._to_xyz(surf_normal), fallback=(0.0, 0.0, 1.0))
+    v_cam = kinematics.project_axis_to_machine_mode(cam_axis, machine_mode=machine_mode)
+    w = max(0.0, min(1.0, float(blend)))
+
+    if w >= 0.999:
+        v = v_cam
+    elif w <= 1e-4:
+        v = kinematics.project_axis_to_machine_mode(v_base, machine_mode=machine_mode)
+    else:
+        v_b = kinematics.project_axis_to_machine_mode(v_base, machine_mode=machine_mode)
+        v = kinematics.project_axis_to_machine_mode(
+            kinematics.slerp_unit_vec(v_b, v_cam, w), machine_mode=machine_mode
+        )
+
+    min_dot = float(min_normal_dot)
+    if kinematics._v_dot(v, n_u) < min_dot:
+        n_target = kinematics.project_axis_to_machine_mode(n_u, machine_mode=machine_mode)
+        if kinematics._v_dot(n_target, n_u) >= min_dot:
+            lo, hi = 0.0, 1.0
+            for _ in range(10):
+                mid = 0.5 * (lo + hi)
+                cand = kinematics.project_axis_to_machine_mode(
+                    kinematics.slerp_unit_vec(v, n_target, mid), machine_mode=machine_mode
+                )
+                if kinematics._v_dot(cand, n_u) >= min_dot:
+                    hi = mid
+                else:
+                    lo = mid
+            v = kinematics.project_axis_to_machine_mode(
+                kinematics.slerp_unit_vec(v, n_target, hi), machine_mode=machine_mode
+            )
+        else:
+            v = n_target
+
+    return v
+
+
+def compute_camera_ik_seed(cam_axis, start_c=0.0, machine_mode="5Axis_AC", a_min=-140.0, a_max=140.0):
+    """Return initial (seed_a, seed_b, seed_c) from cam_axis so IK starts on the viewed trunnion side."""
+    vx, vy, vz = kinematics.project_axis_to_machine_mode(cam_axis, machine_mode=machine_mode)
+    if machine_mode == "4Axis_A_X":
+        a_deg, _ = kinematics.solve_4axis_angle(vx, vy, vz, rotary_axis="X", prev_angle=0.0)
+        return a_deg, 0.0, 0.0
+    if machine_mode == "4Axis_B_Y":
+        b_deg, _ = kinematics.solve_4axis_angle(vx, vy, vz, rotary_axis="Y", prev_angle=0.0)
+        return 0.0, b_deg, 0.0
+    a_deg, c_deg, _ = kinematics.solve_ac_angles(
+        vx, vy, vz, prev_a=0.0, prev_c=float(start_c), a_min=a_min, a_max=a_max
+    )
+    return a_deg, 0.0, c_deg
+
+
 def _generate_ocl_dropcutter_passes(targets, obj, tool_rad, stock_allowance):
     """Pre-index selected faces to average normal +Z, run OCL BallCutter DropCutter, map back."""
     try:
@@ -1735,14 +1827,23 @@ def _generate_ocl_dropcutter_passes(targets, obj, tool_rad, stock_allowance):
     eff_r = float(tool_rad) + float(stock_allowance)
 
     avg_n = App.Vector(0.0, 0.0, 0.0)
-    for parent_obj, _, face in targets:
-        u0, u1, v0, v1 = face.ParameterRange
-        n = App.Vector(face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1)))
-        if n.Length > 1e-6:
-            n.normalize()
-            out_s = cam_common.auto_outward_sign(parent_obj, face) if auto_out else 1.0
-            sign = -1.0 if (invert_n ^ (out_s < 0.0)) else 1.0
-            avg_n += (n * (sign * max(face.Area, 1.0)))
+    if str(getattr(obj, "TiltMode", "LeadTilt")) == "CameraView" and hasattr(obj, "CameraAxis"):
+        ca = getattr(obj, "CameraAxis", None)
+        if ca is not None:
+            cam_v = App.Vector(float(ca.x), float(ca.y), float(ca.z))
+            if cam_v.Length > 1e-6:
+                cam_v.normalize()
+                avg_n = cam_v
+
+    if avg_n.Length < 1e-6:
+        for parent_obj, _, face in targets:
+            u0, u1, v0, v1 = face.ParameterRange
+            n = App.Vector(face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1)))
+            if n.Length > 1e-6:
+                n.normalize()
+                out_s = cam_common.auto_outward_sign(parent_obj, face) if auto_out else 1.0
+                sign = -1.0 if (invert_n ^ (out_s < 0.0)) else 1.0
+                avg_n += (n * (sign * max(face.Area, 1.0)))
 
     if avg_n.Length < 1e-6:
         avg_n = App.Vector(0.0, 0.0, 1.0)
@@ -1919,6 +2020,7 @@ class Surface5XProxy:
             ("App::PropertyFloat", "LeadAngle", "Orientation", "Lead angle along cut tangent (deg; keeps ball off dead center)", 12.0),
             ("App::PropertyFloat", "TiltAngle", "Orientation", "Cross-cut sideways tilt angle (deg)", 0.0),
             ("App::PropertyFloat", "RadialWeight", "Orientation", "Blend weight for RadialFromAxis hub tilt (0..0.85)", 0.35),
+            ("App::PropertyFloat", "CameraBlend", "Orientation", "Blend weight toward CameraAxis in CameraView mode (0..1; 1.0 = fixed camera start angle)", 1.0),
             ("App::PropertyFloat", "PoleAvoidDeg", "Orientation", "Minimum tilt from vertical Z to avoid A=0 C-axis whip (deg)", 3.0),
             ("App::PropertyInteger", "SmoothAxisPasses", "Orientation", "Tool-axis smoothing passes per flowline", 2),
             ("App::PropertyInteger", "USteps", "Sampling", "U grid steps (DirectUVFlowline)", 40),
@@ -1995,10 +2097,28 @@ class Surface5XProxy:
             obj.SpacingMode = ["StepoverMM", "FixedUVCount"]
             obj.SpacingMode = "FixedUVCount" if is_restore else "StepoverMM"
 
+        if not hasattr(obj, "CameraAxis"):
+            obj.addProperty(
+                "App::PropertyVector",
+                "CameraAxis",
+                "Orientation",
+                "Captured 3D viewport spindle start direction for CameraView tilt mode",
+            )
+            obj.CameraAxis = App.Vector(0.0, 0.0, 1.0) if App is not None else (0.0, 0.0, 1.0)
+
+        _tilt_modes = ["LeadTilt", "RadialFromAxis", "FixedWorldTilt", "CameraView"]
         if not hasattr(obj, "TiltMode"):
             obj.addProperty("App::PropertyEnumeration", "TiltMode", "Orientation", "5-axis tool tilt strategy")
-            obj.TiltMode = ["LeadTilt", "RadialFromAxis", "FixedWorldTilt"]
+            obj.TiltMode = _tilt_modes
             obj.TiltMode = "LeadTilt"
+        else:
+            try:
+                cur_tm = str(obj.TiltMode)
+                if "CameraView" not in obj.getEnumerationsOfProperty("TiltMode"):
+                    obj.TiltMode = _tilt_modes
+                    obj.TiltMode = cur_tm if cur_tm in _tilt_modes else "LeadTilt"
+            except Exception:
+                pass
 
         if not hasattr(obj, "MachineMode"):
             obj.addProperty(
@@ -2054,6 +2174,13 @@ class Surface5XProxy:
         tilt_deg = float(obj.TiltAngle)
         tilt_mode = str(getattr(obj, "TiltMode", "LeadTilt"))
         radial_w = float(getattr(obj, "RadialWeight", 0.35))
+        cam_blend = max(0.0, min(1.0, float(getattr(obj, "CameraBlend", 1.0))))
+        cam_axis_prop = getattr(obj, "CameraAxis", None)
+        cam_axis_xyz = (
+            kinematics._v_norm(kinematics._to_xyz(cam_axis_prop), fallback=(0.0, 0.0, 1.0))
+            if cam_axis_prop is not None
+            else (0.0, 0.0, 1.0)
+        )
         pole_avoid = float(getattr(obj, "PoleAvoidDeg", 3.0))
         smooth_passes = int(getattr(obj, "SmoothAxisPasses", 2))
         lin_nontcp = bool(getattr(obj, "LinearizeNonTCP", True))
@@ -2126,7 +2253,7 @@ class Surface5XProxy:
             ref_win_mm = min(18.0, max(6.0, 6.0 * smooth_passes)) if smooth_passes > 0 else 0.0
             ref_normals = smooth_axis_reference_normals(pass_pts, window_mm=ref_win_mm)
             for i in range(n_pts):
-                c_xyz, _ = pass_pts[i]
+                c_xyz, n_exact = pass_pts[i]
                 n_ref = ref_normals[i]
                 if i == 0:
                     tang = kinematics._v_sub(pass_pts[1][0], c_xyz)
@@ -2138,17 +2265,42 @@ class Surface5XProxy:
                 if is_rev and lock_zz_ori:
                     tang = (-tang[0], -tang[1], -tang[2])
 
-                v_ax = kinematics.compute_tilted_tool_axis(
-                    n_ref,
-                    tangent=tang,
-                    lead_deg=lead_deg,
-                    tilt_deg=tilt_deg,
-                    tilt_mode=tilt_mode,
-                    point_xyz=c_xyz,
-                    radial_weight=radial_w,
-                    pole_avoid_deg=pole_avoid,
-                    machine_mode=machine_mode,
-                )
+                if tilt_mode == "CameraView":
+                    v_base = (
+                        kinematics.compute_tilted_tool_axis(
+                            n_ref,
+                            tangent=tang,
+                            lead_deg=lead_deg,
+                            tilt_deg=tilt_deg,
+                            tilt_mode="LeadTilt",
+                            point_xyz=c_xyz,
+                            radial_weight=0.0,
+                            pole_avoid_deg=pole_avoid,
+                            machine_mode=machine_mode,
+                        )
+                        if cam_blend < 0.999
+                        else cam_axis_xyz
+                    )
+                    v_ax = compute_camera_blended_axis(
+                        n_exact,
+                        v_base,
+                        cam_axis_xyz,
+                        blend=cam_blend,
+                        min_normal_dot=0.20,
+                        machine_mode=machine_mode,
+                    )
+                else:
+                    v_ax = kinematics.compute_tilted_tool_axis(
+                        n_ref,
+                        tangent=tang,
+                        lead_deg=lead_deg,
+                        tilt_deg=tilt_deg,
+                        tilt_mode=tilt_mode,
+                        point_xyz=c_xyz,
+                        radial_weight=radial_w,
+                        pole_avoid_deg=pole_avoid,
+                        machine_mode=machine_mode,
+                    )
                 nom_axes.append(v_ax)
 
             axes = smooth_axis_sequence(nom_axes, passes=smooth_passes)
@@ -2265,8 +2417,18 @@ class Surface5XProxy:
                 continue
 
             # Track previous pass start & end rotary states per layer (reset at ClearanceHeight between layers)
-            prev_pass_start_abc = (0.0, 0.0, start_c)
-            prev_pass_end_abc = (0.0, 0.0, start_c)
+            if tilt_mode == "CameraView":
+                init_seed_abc = compute_camera_ik_seed(
+                    cam_axis_xyz,
+                    start_c=start_c,
+                    machine_mode=machine_mode,
+                    a_min=a_min,
+                    a_max=a_max,
+                )
+            else:
+                init_seed_abc = (0.0, 0.0, start_c)
+            prev_pass_start_abc = init_seed_abc
+            prev_pass_end_abc = init_seed_abc
             prev_pass_start_cxyz = None
             prev_pass_end_cxyz = None
 
@@ -2280,7 +2442,7 @@ class Surface5XProxy:
                     d_to_start = kinematics._v_len(kinematics._v_sub(c_first, prev_pass_start_cxyz))
                     seed_a, seed_b, seed_c = prev_pass_end_abc if d_to_end <= d_to_start else prev_pass_start_abc
                 else:
-                    seed_a, seed_b, seed_c = 0.0, 0.0, start_c
+                    seed_a, seed_b, seed_c = init_seed_abc
 
                 cur_a, cur_b, cur_c = seed_a, seed_b, seed_c
                 pass_poses = []
@@ -2635,6 +2797,8 @@ _SURFACE_SNAPSHOT_PROPS = (
     "LeadInLength",
     "InvertNormal",
     "TiltMode",
+    "CameraAxis",
+    "CameraBlend",
     "LeadAngle",
     "TiltAngle",
     "RadialWeight",
@@ -2675,6 +2839,7 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         ("LeadTilt", "Lead & Side Tilt (General 3D Surfaces)"),
         ("RadialFromAxis", "Tilt Outward from Hub Axis (Blades / Impellers)"),
         ("FixedWorldTilt", "Fixed World Tilt (Consistent Lean)"),
+        ("CameraView", "Camera View (Start Angle + Auto-Avoid)"),
     ]
 
     def __init__(self, obj):
@@ -2684,6 +2849,12 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         self._applied = False
         self._committed = False
         self._porcupine = _PorcupineAxisOverlay()
+        _ca_init = getattr(obj, "CameraAxis", None)
+        self._cam_axis = (
+            kinematics._v_norm(kinematics._to_xyz(_ca_init), fallback=(0.0, 0.0, 1.0))
+            if _ca_init is not None
+            else (0.0, 0.0, 1.0)
+        )
 
         self.setMinimumWidth(470)
         layout = QtWidgets.QVBoxLayout(self)
@@ -2869,6 +3040,33 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         idx_t = self.tilt_mode_cb.findData(cur_tm)
         self.tilt_mode_cb.setCurrentIndex(idx_t if idx_t >= 0 else 0)
         self.cut_form.addRow("Tool Tilt Mode:", self.tilt_mode_cb)
+
+        self.cam_tilt_row = QtWidgets.QWidget()
+        cam_tl = QtWidgets.QHBoxLayout(self.cam_tilt_row)
+        cam_tl.setContentsMargins(0, 0, 0, 0)
+        cam_tl.setSpacing(6)
+        self.btn_capture_cam = QtWidgets.QPushButton("Capture View")
+        self.btn_capture_cam.setToolTip(
+            "Orbit the 3D viewport to look down your desired spindle approach, then click Capture View "
+            "(also seeds initial A/C branch automatically)."
+        )
+        self.cam_blend_spin = QtWidgets.QSpinBox()
+        self.cam_blend_spin.setRange(0, 100)
+        self.cam_blend_spin.setSingleStep(10)
+        self.cam_blend_spin.setSuffix("%")
+        self.cam_blend_spin.setValue(int(round(max(0.0, min(1.0, float(getattr(obj, "CameraBlend", 1.0)))) * 100.0)))
+        self.cam_blend_spin.setToolTip(
+            "100% = hold captured camera angle (only tilting where shank auto-avoidance is needed).\n"
+            "Lower values blend between the local surface normal (Lead/Side Tilt) and the camera angle."
+        )
+        cam_tl.addWidget(self.btn_capture_cam, 1)
+        cam_tl.addWidget(QtWidgets.QLabel("Blend:"))
+        cam_tl.addWidget(self.cam_blend_spin)
+        self.cut_form.addRow("Camera Angle:", self.cam_tilt_row)
+
+        self.cam_angle_lbl = QtWidgets.QLabel("")
+        self.cam_angle_lbl.setStyleSheet("QLabel { color: #38bdf8; font-size: 11px; }")
+        self.cut_form.addRow("", self.cam_angle_lbl)
 
         self.lead_spin = QtWidgets.QDoubleSpinBox()
         self.lead_spin.setRange(-60.0, 60.0)
@@ -3099,7 +3297,9 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
 
         self.tc_cb.currentIndexChanged.connect(self._sync_widgets)
         self.mode_cb.currentIndexChanged.connect(self._sync_widgets)
-        self.tilt_mode_cb.currentIndexChanged.connect(self._sync_widgets)
+        self.tilt_mode_cb.currentIndexChanged.connect(self._on_tilt_mode_changed)
+        self.btn_capture_cam.clicked.connect(self._capture_camera_view)
+        self.cam_blend_spin.valueChanged.connect(self._sync_widgets)
         self.zz_cb.toggled.connect(self._sync_widgets)
         self.col_cb.toggled.connect(self._sync_widgets)
         self.lin_cb.toggled.connect(self._sync_widgets)
@@ -3124,6 +3324,35 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
             f"My 5-Axis CAM — 3D Ball Surface: {lbl} ({face_cnt} face{'s' if face_cnt != 1 else ''})"
         )
 
+    def _on_tilt_mode_changed(self):
+        if (self.tilt_mode_cb.currentData() or "LeadTilt") == "CameraView":
+            # Auto-capture current view if CameraAxis is still default +Z
+            if abs(self._cam_axis[0]) < 1e-4 and abs(self._cam_axis[1]) < 1e-4 and self._cam_axis[2] > 0.999:
+                self._cam_axis = _capture_viewport_spindle_axis()
+        self._sync_widgets()
+
+    def _capture_camera_view(self):
+        self._cam_axis = _capture_viewport_spindle_axis()
+        self._sync_widgets()
+
+    def _update_camera_readout(self, m_mode):
+        a_s, b_s, c_s = compute_camera_ik_seed(
+            self._cam_axis,
+            start_c=float(getattr(self.obj, "StartC", 0.0)) if ui_helpers.is_obj_alive(self.obj) else 0.0,
+            machine_mode=m_mode,
+            a_min=self.a_min.value(),
+            a_max=self.a_max.value(),
+        )
+        if m_mode == "4Axis_A_X":
+            ang_txt = f"A={a_s:.1f} deg"
+        elif m_mode == "4Axis_B_Y":
+            ang_txt = f"B={b_s:.1f} deg"
+        else:
+            ang_txt = f"A={a_s:.1f} deg, C={c_s:.1f} deg"
+        self.cam_angle_lbl.setText(
+            f"Captured start axis: {ang_txt}  (vec {self._cam_axis[0]:+.2f}, {self._cam_axis[1]:+.2f}, {self._cam_axis[2]:+.2f})"
+        )
+
     def _sync_widgets(self):
         tc = self.tc_cb.currentData()
         _, is_ball = ui_helpers.describe_tool_controller(tc)
@@ -3141,7 +3370,13 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         ui_helpers.set_form_row_visible(self.cut_form, self.stay_down_cb, zz_on)
 
         tm = self.tilt_mode_cb.currentData() or "LeadTilt"
-        show_tilt = (tm != "FixedWorldTilt")
+        is_cam_tm = (tm == "CameraView")
+        cam_blend_pct = self.cam_blend_spin.value()
+        show_lead_row = (not is_cam_tm) or (cam_blend_pct < 100)
+        ui_helpers.set_form_row_visible(self.cut_form, self.cam_tilt_row, is_cam_tm)
+        ui_helpers.set_form_row_visible(self.cut_form, self.cam_angle_lbl, is_cam_tm)
+        ui_helpers.set_form_row_visible(self.cut_form, self.lead_tilt_row, show_lead_row)
+        show_tilt = (tm != "FixedWorldTilt") and show_lead_row
         self.tilt_inline_lbl.setVisible(show_tilt)
         self.tilt_spin.setVisible(show_tilt)
         ui_helpers.set_form_row_visible(self.cut_form, self.rad_w_spin, tm == "RadialFromAxis")
@@ -3153,6 +3388,8 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         m_mode = self.machine_mode_cb.currentData() or "5Axis_AC"
         is_5ax = (m_mode == "5Axis_AC")
         ui_helpers.set_form_row_visible(self.adv_form, self.a_limits_row, is_5ax)
+        if is_cam_tm:
+            self._update_camera_readout(m_mode)
 
         p_on = self.polar_cb.isChecked()
         ui_helpers.set_form_row_visible(self.cut_form, self.polar_params_row, p_on)
@@ -3229,6 +3466,10 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         self.obj.LeadInLength = self.lead_in_spin.value()
         self.obj.InvertNormal = self.inv_cb.isChecked()
         self.obj.TiltMode = self.tilt_mode_cb.currentData() or "LeadTilt"
+        if hasattr(self.obj, "CameraAxis"):
+            self.obj.CameraAxis = App.Vector(self._cam_axis[0], self._cam_axis[1], self._cam_axis[2])
+        if hasattr(self.obj, "CameraBlend"):
+            self.obj.CameraBlend = self.cam_blend_spin.value() / 100.0
         self.obj.LeadAngle = self.lead_spin.value()
         self.obj.TiltAngle = self.tilt_spin.value()
         self.obj.RadialWeight = self.rad_w_spin.value()
