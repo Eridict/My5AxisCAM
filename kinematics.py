@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6 Shared 4-Axis & 5-Axis Non-TCP Kinematics Engine (Right-Hand Convention).
+"""My5AxisCAM v2.6.1 Shared 4-Axis & 5-Axis Non-TCP Kinematics Engine (Right-Hand Convention).
 
 Supported Machine Modes:
  - 5Axis_AC  : 5-axis A (tilt around X) + C (rotary around Z), forward RotX(+A) * RotZ(+C)

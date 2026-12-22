@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.1 3+2 Indexed Auto-Positional & OCL 3D Surface Operation (Multi-Plane Auto-Grouping, Camera-View Alignment, Direct OCL Flat/Ball/Bullnose, Live Visual Preview, Stock-Swing Safe Retract)."""
+"""My5AxisCAM v2.6.1 3+2 Indexed Auto-Positional & OCL 3D Surface Operation (Multi-Plane Auto-Grouping, Camera-View OCL Alignment, Direct OCL Flat/Ball/Bullnose, Live Visual Preview, Stock-Swing Safe Retract)."""
 
 import math
 import numpy as np
@@ -1394,9 +1394,9 @@ def _compute_rotated_stock_top_grid(job, rot, pivot_len, xs, ys, active_mask, to
     """Compute per-XY upper Z surface of rotated Job.Stock across grid (ys[:, None], xs[None, :]).
 
     Eliminates tilted-stock air-cutting during Z-stepdown roughing:
-      - Cylindrical Job.Stock: exact analytical ray-cylinder + endcap intersection (expanded by tool_rad).
-      - Rectangular box Job.Stock (or generic bbox fallback): exact Minkowski disk-expanded ray-AABB slab.
-      - Arbitrary custom Job.Stock solid: OCL CylCutter drop-cutter upper envelope on rotated stock mesh.
+    - Cylindrical Job.Stock: exact analytical ray-cylinder + endcap intersection (expanded by tool_rad).
+    - Rectangular box Job.Stock (or generic bbox fallback): exact Minkowski disk-expanded ray-AABB slab.
+    - Arbitrary custom Job.Stock solid: OCL CylCutter drop-cutter upper envelope on rotated stock mesh.
     Returns (ny, nx) float64 array (NaN where cutter misses stock), or None if no Job.Stock exists.
     """
     if job is None or not hasattr(job, "Stock") or job.Stock is None:
@@ -2945,8 +2945,8 @@ def _solve_camera_alignment(
 ):
     """Solve snapped + offset rotary angles and exact matching App.Rotation from a camera axis.
 
-    Rebuilds rot directly from the final (a_deg, b_deg, c_deg) so TempGeo, the live Coin3D
-    preview, and emitted G0 rotary commands stay locked in exact 0.0000-deg agreement.
+    Rebuilds rot directly from the final (a_deg, b_deg, c_deg) so the live Coin3D preview,
+    rotated OCL STL, and emitted G0 rotary commands stay locked in exact 0.0000-deg agreement.
     Returns (angle_a, angle_b, angle_c, rot, eff_normal, off_plane_deg, clamped).
     """
     axis = App.Vector(cam_axis) if cam_axis is not None else App.Vector(0.0, 0.0, 1.0)
@@ -3000,7 +3000,7 @@ def _build_camera_plane_group(
     a_max=140.0,
     flip_axis=False,
 ):
-    """Collect all selected faces/edges into a single indexed plane aligned to the camera axis."""
+    """Collect selected faces into a single indexed plane aligned to the camera axis (OCL-only)."""
     faces = []
     edges = []
     for s in sel:
@@ -3017,7 +3017,10 @@ def _build_camera_plane_group(
         "has_slot_walls": False,
         "edge_error": "",
     }
-    if not faces and not edges:
+    if not faces:
+        meta["edge_error"] = (
+            "Camera View uses 3D Surface (OCL), which requires at least one selected face."
+        )
         return [], meta
 
     a_deg, b_deg, c_deg, rot, eff_normal, off_deg, clamped = _solve_camera_alignment(
@@ -3034,7 +3037,7 @@ def _build_camera_plane_group(
     grp = {
         "normal": eff_normal,
         "faces": faces,
-        "edges": edges,
+        "edges": [],
         "kinds": {"camera"},
         "angle_a": a_deg,
         "angle_b": b_deg,
@@ -3239,7 +3242,7 @@ def _group_selected_faces_by_plane(
                 if world_ax is not None:
                     meta["has_cylinders"] = True
                     _add_to_groups(world_ax, face_obj=sub_obj, source_kind="cylinder")
-                    continue
+                continue
 
             try:
                 u_min, u_max, v_min, v_max = sub_obj.ParameterRange
@@ -3627,15 +3630,48 @@ _last_a_min = -140.0
 _last_a_max = 140.0
 _last_pivot_length = 0.0
 _last_return_to_zero = True
-_last_align_source = "auto"
 _last_camera_snap = 5.0
+
+
+def _detect_selection_alignment_default(sel):
+    """Default to 'camera' only when selection consists purely of freeform/non-planar faces."""
+    has_planar = False
+    has_cyl = False
+    has_freeform = False
+    has_edges = False
+    plane_cls = getattr(Part, "Plane", None)
+
+    for s in sel:
+        for sub_obj in getattr(s, "SubObjects", []):
+            stype = getattr(sub_obj, "ShapeType", "")
+            if stype == "Edge":
+                has_edges = True
+            elif stype == "Face" or (
+                hasattr(sub_obj, "ParameterRange") and len(sub_obj.ParameterRange) == 4
+            ):
+                if _is_cylinder_or_cone_surface(sub_obj):
+                    has_cyl = True
+                else:
+                    surf = getattr(sub_obj, "Surface", None)
+                    is_plane = (plane_cls is not None and isinstance(surf, plane_cls)) or (
+                        type(surf).__name__ == "Plane"
+                    )
+                    if is_plane:
+                        has_planar = True
+                    else:
+                        has_freeform = True
+
+    if has_freeform and not has_planar and not has_cyl and not has_edges:
+        return "camera"
+    return "auto"
 
 
 class _PositionalAssistantDialog(QtWidgets.QDialog):
     _ALIGN_SOURCES = [
         ("auto", "Auto (From Selected Faces / Edges)"),
-        ("camera", "Camera View (Current 3D Viewport Angle)"),
+        ("camera", "Camera View (3D Surface OCL Only)"),
     ]
+    _CAMERA_ALLOWED_OPS = ("3D Surface (OCL)",)
     _SNAP_OPTIONS = [
         (0.0, "Off (Exact Camera Angle)"),
         (1.0, "1 deg"),
@@ -3660,6 +3696,7 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         self.sel = sel
         self.ops_dict = ops_dict
         self.groups = []
+        self._last_auto_op = None
         self.captured_cam_axis = _get_camera_spindle_axis()
         self._sel_center, self._sel_radius = _selection_center_and_radius(sel)
         self._axis_overlay = _CameraAxisPreviewOverlay()
@@ -3686,9 +3723,9 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         idx_al = self.align_cb.findData(default_align_source)
         self.align_cb.setCurrentIndex(idx_al if idx_al >= 0 else 0)
         self.align_cb.setToolTip(
-            "Auto: aligns each selected face, bore, slot, or edge loop automatically.\n"
-            "Camera View: orbit the 3D viewport to look down the desired spindle angle, "
-            "then click Capture Current View (great for sculpted/freeform 3+2 cuts)."
+            "Auto: aligns each selected planar face, bore, slot, or edge loop for 2.5D/3D ops.\n"
+            "Camera View: orbit the 3D viewport to aim the spindle for 3D Surface (OCL) on "
+            "curved/freeform faces."
         )
         self.form.addRow("Alignment Source:", self.align_cb)
 
@@ -3747,7 +3784,6 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         self.form.addRow("Fine Angle Offset:", self.cam_off_widget)
 
         self.op_cb = QtWidgets.QComboBox()
-        self.op_cb.addItems(list(ops_dict.keys()))
         self.form.addRow("Operation:", self.op_cb)
 
         self.a_min_spin = QtWidgets.QDoubleSpinBox()
@@ -3835,6 +3871,7 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         )
+        self.ok_btn = btns.button(QtWidgets.QDialogButtonBox.Ok)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
@@ -3847,19 +3884,55 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         self.off_b_spin.valueChanged.connect(self._refresh_preview)
         self.off_c_spin.valueChanged.connect(self._refresh_preview)
         self.reset_off_btn.clicked.connect(self._reset_camera_offsets)
-        self.op_cb.currentIndexChanged.connect(self._refresh_preview)
+        self.op_cb.currentIndexChanged.connect(self._on_op_changed)
         self.a_min_spin.valueChanged.connect(self._refresh_preview)
         self.a_max_spin.valueChanged.connect(self._refresh_preview)
         self.flip_axis_cb.toggled.connect(self._refresh_preview)
         self.polar_cb.toggled.connect(self._refresh_preview)
         self.polar_count_spin.valueChanged.connect(self._refresh_preview)
         self.polar_span_spin.valueChanged.connect(self._refresh_preview)
-        self._auto_select_best_default_op()
+        self._sync_op_choices()
+        self._refresh_preview()
+
+    def _sync_op_choices(self):
+        align_src = self.align_cb.currentData() or "auto"
+        is_cam = (align_src == "camera")
+        allowed = (
+            [k for k in self.ops_dict.keys() if k in self._CAMERA_ALLOWED_OPS]
+            if is_cam
+            else list(self.ops_dict.keys())
+        )
+
+        self.op_cb.blockSignals(True)
+        self.op_cb.clear()
+        self.op_cb.addItems(allowed)
+        if is_cam:
+            self.op_cb.setCurrentIndex(0)
+            self.op_cb.setToolTip(
+                "Camera View alignment is restricted to 3D Surface (OCL) for curved/freeform faces."
+            )
+        else:
+            idx = self.op_cb.findText(self._last_auto_op) if self._last_auto_op else -1
+            if idx >= 0:
+                self.op_cb.setCurrentIndex(idx)
+            else:
+                self._auto_select_best_default_op()
+                self._last_auto_op = self.op_cb.currentText()
+            self.op_cb.setToolTip("Select the 2.5D or 3D operation to run on each indexed plane.")
+        self.op_cb.setEnabled(len(allowed) > 1)
+        self.op_cb.blockSignals(False)
+
+    def _on_op_changed(self):
+        if (self.align_cb.currentData() or "auto") == "auto":
+            txt = self.op_cb.currentText()
+            if txt:
+                self._last_auto_op = txt
         self._refresh_preview()
 
     def _on_align_source_changed(self):
         if (self.align_cb.currentData() or "auto") == "camera":
             self.captured_cam_axis = _get_camera_spindle_axis()
+        self._sync_op_choices()
         self._refresh_preview()
 
     def _capture_current_view(self):
@@ -3975,6 +4048,9 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         else:
             self._axis_overlay.detach()
 
+        if self.ok_btn is not None:
+            self.ok_btn.setEnabled(bool(self.groups))
+
         if not self.groups:
             err = meta.get("edge_error") or "No valid faces or coplanar edges found in selection."
             self.preview_lbl.setText(err)
@@ -4003,8 +4079,8 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
             snap_deg = float(self.cam_snap_cb.currentData() or 0.0)
             snap_txt = f"snapped to {snap_deg:g} deg" if snap_deg > 1e-6 else "exact"
             txt = (
-                f"<b>Camera View Alignment ({snap_txt}):</b> <b>{_format_angle_readable(g, mode)}</b> "
-                f"({_describe_group(g)}).<br>"
+                f"<b>Camera View — 3D Surface (OCL) ({snap_txt}):</b> "
+                f"<b>{_format_angle_readable(g, mode)}</b> ({_describe_group(g)}).<br>"
                 f"<i>Cyan 3D arrow shows the spindle approach axis. Orbit the viewport and click "
                 f"<b>Capture Current View</b> to update.</i>"
             )
@@ -4026,6 +4102,12 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         any_clamped = any(g.get("clamped", False) for g in self.groups)
         if meta.get("edge_error"):
             self.warn_lbl.setText(f"<b>Edge Alignment Warning:</b> {meta['edge_error']}")
+            self.warn_lbl.setVisible(True)
+        elif op_type == "3D Surface (OCL)" and _import_ocl() is None:
+            self.warn_lbl.setText(
+                "<b>OpenCamLib Not Found:</b> <code>ocl</code> is not installed in this FreeCAD build; "
+                "3D Surface (OCL) will generate an empty path until OCL is available."
+            )
             self.warn_lbl.setVisible(True)
         elif mode != "5Axis_AC" and max_off > 1.5:
             rot_name = "Y (B-axis)" if mode == "4Axis_B_Y" else "X (A-axis)"
@@ -4062,10 +4144,10 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
 
 
 def run_normal_positional(sel, job):
-    """Auto-group selected faces by plane orientation (or Camera View) and run 3+2 / 3+1 indexed ops."""
+    """Auto-group selected faces by plane orientation (or Camera View for OCL) and run 3+2 / 3+1 indexed ops."""
     global _active_queue, _active_assistant_dlg
     global _last_machine_mode, _last_a_min, _last_a_max, _last_pivot_length, _last_return_to_zero
-    global _last_align_source, _last_camera_snap
+    global _last_camera_snap
     doc = App.ActiveDocument
     if not sel or not any(s.SubObjects for s in sel):
         App.Console.PrintError("[My5AxisCAM] Please select one or more faces for indexed positional machining.\n")
@@ -4124,7 +4206,7 @@ def run_normal_positional(sel, job):
         default_a_max=_last_a_max,
         default_pivot_len=default_piv,
         default_return_to_zero=_last_return_to_zero,
-        default_align_source=_last_align_source,
+        default_align_source=_detect_selection_alignment_default(sel),
         default_camera_snap=_last_camera_snap,
     )
     dlg.setModal(False)
@@ -4134,16 +4216,18 @@ def run_normal_positional(sel, job):
 
     def _on_accepted():
         global _active_queue, _last_machine_mode, _last_a_min, _last_a_max
-        global _last_pivot_length, _last_return_to_zero, _last_align_source, _last_camera_snap
+        global _last_pivot_length, _last_return_to_zero, _last_camera_snap
         machine_mode = dlg.mode_cb.currentData() or "5Axis_AC"
+        align_src = dlg.align_cb.currentData() or "auto"
         _last_machine_mode = machine_mode
-        _last_align_source = dlg.align_cb.currentData() or "auto"
         _last_camera_snap = float(dlg.cam_snap_cb.currentData() or 0.0)
         _last_a_min = float(dlg.a_min_spin.value())
         _last_a_max = float(dlg.a_max_spin.value())
         _last_pivot_length = float(dlg.pivot_spin.value())
         _last_return_to_zero = bool(dlg.ret_zero_cb.isChecked())
         choice = dlg.op_cb.currentText()
+        if align_src == "camera":
+            choice = "3D Surface (OCL)"
         groups = dlg.groups
         if not groups:
             App.Console.PrintError("[My5AxisCAM] No valid faces found in selection.\n")

@@ -6,7 +6,7 @@ import FreeCADGui as Gui
 class My5AxisCAMWorkbench(Gui.Workbench):
     MenuText = "My 5-Axis CAM"
     ToolTip = (
-        "My5AxisCAM v2.6 — 4/5-Axis Side-Wall Milling (Swarf), 3+2/3+1 Indexed Milling, "
+        "My5AxisCAM v2.6.1 — 4/5-Axis Side-Wall Milling (Swarf), 3+2/3+1 Indexed Milling, "
         "Experimental 3D Ball Surfacing, and Real-Time Voxel Simulator"
     )
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Multi-Face 4/5-Axis Swarf Milling Operation (v2.6: 5-Axis A/C & 4-Axis X/Y, Chain-First Multi-Pass, Adjacent-Face Gouge Guard, Ruled-Surface Guard, Non-TCP Linearization, Planar Fast-Path & G93)."""
+"""Multi-Face 4/5-Axis Swarf Milling Operation (v2.6.1: 5-Axis A/C & 4-Axis X/Y, Chain-First Multi-Pass, Adjacent-Face Gouge Guard, Ruled-Surface Guard, Non-TCP Linearization, Planar Fast-Path & G93)."""
 
 import math
 import numpy as np

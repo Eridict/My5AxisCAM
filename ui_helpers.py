@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Shared Non-Modal Dialog Manager, Tool Controller Picker & Interactive Face Picker for My5AxisCAM v2.6."""
+"""Shared Non-Modal Dialog Manager, Tool Controller Picker & Interactive Face Picker for My5AxisCAM v2.6.1."""
 
 try:
     import FreeCAD as App

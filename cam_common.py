@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6 Shared CAM Helpers, Multi-Job Resolution & Full Job.Model Obstacle Builder.
+"""My5AxisCAM v2.6.1 Shared CAM Helpers, Multi-Job Resolution & Full Job.Model Obstacle Builder.
 
 Consolidates shared FreeCAD utilities across Swarf, 3+2/3+1 Positional, 3D Ball Surface,
 Commands, UI Helpers, and Simulator so there are zero cross-module helper duplicates:

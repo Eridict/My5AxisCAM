@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6 Real-Time 4/5-Axis SDF + Surface Nets Simulator (Per-Chunk Coin3D, CAD Gouge/Stock Heatmap, Live Color/Transparency, Ball/Flat, G0 Crash & .nc Loader)."""
+"""My5AxisCAM v2.6.1 Real-Time 4/5-Axis SDF + Surface Nets Simulator (Per-Chunk Coin3D, CAD Gouge/Stock Heatmap, Live Color/Transparency, Ball/Flat, G0 Crash & .nc Loader)."""
 
 import math
 import os
@@ -1587,7 +1587,7 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
 
     def __init__(self, job=None):
         super().__init__(Gui.getMainWindow())
-        self.setWindowTitle("My 5-Axis CAM v2.6 — Real-Time SDF Simulator")
+        self.setWindowTitle("My 5-Axis CAM v2.6.1 — Real-Time SDF Simulator")
         self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)
         self.setMinimumWidth(420)
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FreeCAD GUI Commands and Strategy Picker for My5AxisCAM v2.6 (with per-button SVG symbols)."""
+"""FreeCAD GUI Commands and Strategy Picker for My5AxisCAM v2.6.1 (with per-button SVG symbols)."""
 
 import os
 import FreeCAD as App

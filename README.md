@@ -54,7 +54,7 @@ Once installed, a **My 5-Axis CAM** toolbar appears automatically inside FreeCAD
 
 ### 3+2 Pos — Multi-Plane Indexed Milling & OCL 3D Surface
 - Tilts angled faces flat for FreeCAD's native **Pocket**, **3D Pocket**, **Profile**, **MillFace**, **Adaptive**, **Helix**, **Slot**, **Drilling**, **Thread Milling**, **Deburr**, and **Engrave** operations, or runs direct **3D Surface (OCL)** drop-cutter roughing and finishing (**Flat**, **Ball**, or **Bullnose**) with per-XY rotated stock clipping and full `Job.Model` collision lifting.
-- Aligns either **Auto** (grouping multiple selected faces, blind bores, slot walls, and edge loops by plane angle) or from **Camera View** (orbit the 3D viewport to aim the spindle, snap angles, fine-tune `dA/dB/dC`, and preview with a live cyan spindle-axis arrow).
+- Aligns either **Auto** (grouping multiple selected faces, blind bores, slot walls, and edge loops by plane angle for 2.5D/3D ops) or from **Camera View** (**3D Surface (OCL)** only — auto-selected for freeform/curved faces; orbit the 3D viewport to aim the spindle, snap angles, fine-tune `dA/dB/dC`, and preview with a live cyan spindle-axis arrow).
 - Carries cutting settings from Plane 1 to Planes 2..N, previews 2.5D toolpaths live on angled faces while editing, and supports **Polar Pattern** around the rotary axis with direct double-click editing from the Job tree.
 
 ### 5X Surf (Exp) — 3D Ball-Nose Surfacing
