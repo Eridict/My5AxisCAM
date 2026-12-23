@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.1 Shared CAM Helpers, Multi-Job Resolution & Full Job.Model Obstacle Builder.
+"""My5AxisCAM v2.6.2 Shared CAM Helpers, Multi-Job Resolution, Spatial Grids & Full Job.Model Obstacle Builder.
 
 Consolidates shared FreeCAD utilities across Swarf, 3+2/3+1 Positional, 3D Ball Surface,
 Commands, UI Helpers, and Simulator so there are zero cross-module helper duplicates:
  - icon_path()
  - Selection-aware multi-job find_active_job() & find_parent_job()
- - Stock corner / bounding-box / swing-clearance / tilted-Zmax helpers
- - Feedrate, outward-normal, and BaseFaces target collection helpers
- - Multi-body Job.Model obstacle tessellation (triangles & point clouds) with automatic
-   CAM Model clone deduplication so neighboring bodies, fixtures, and real parts under
-   helper drive surfaces are protected without self-colliding on selected faces.
+ - ToolController inspection (inspect_tool_controller) & feedrate helpers
+ - Stock corner / bounding-box / cylinder / swing-clearance / tilted-Zmax helpers
+ - Outward-normal and BaseFaces target collection helpers
+ - Multi-body Job.Model obstacle tessellation with CAM Model clone deduplication
+ - Shared obstacle cache signature + 3D uniform spatial triangle grid & AABB/point queries
 """
 
 import math
@@ -196,6 +196,58 @@ def find_parent_job(obj, doc=None):
     if target_doc is None and App is not None:
         target_doc = App.ActiveDocument
     return find_active_job(target_doc)
+
+
+def inspect_tool_controller(tc, default_rad=3.0):
+    """Return (tool_radius_mm, is_ball_detected, tool_label) for a FreeCAD ToolController."""
+    rad = float(default_rad)
+    is_ball = False
+    label = "Unknown"
+    if tc is not None and hasattr(tc, "Tool") and tc.Tool is not None:
+        t = tc.Tool
+        label = str(getattr(t, "Label", getattr(t, "Name", "Tool")))
+        if hasattr(t, "Diameter"):
+            try:
+                rad = float(t.Diameter.Value) / 2.0
+            except AttributeError:
+                rad = float(t.Diameter) / 2.0
+        shape_name = str(getattr(t, "ShapeName", "")).lower()
+        t_type = str(getattr(t, "ToolType", "")).lower()
+        tc_lbl = str(getattr(tc, "Label", getattr(tc, "Name", ""))).lower()
+        if "ball" in shape_name or "ball" in label.lower() or "ball" in t_type or "ball" in tc_lbl:
+            is_ball = True
+    return rad, is_ball, label
+
+
+def get_camera_spindle_axis(as_vector=False):
+    """Return unit world spindle direction pointing from the part toward the active 3D viewport camera.
+
+    Looking straight down the desired spindle approach direction means the outward tool axis
+    (+Z in the indexed plane) is the opposite of FreeCAD's ActiveView.getViewDirection().
+    Returns (vx, vy, vz) tuple by default, or App.Vector when as_vector=True (and FreeCAD is loaded).
+    """
+    ax = (0.0, 0.0, 1.0)
+    if App is not None and getattr(App, "GuiUp", False) and Gui is not None:
+        try:
+            view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
+            if view is not None:
+                if hasattr(view, "getViewDirection"):
+                    vdir = view.getViewDirection()
+                    vx, vy, vz = -float(vdir.x), -float(vdir.y), -float(vdir.z)
+                    l = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    if l > 1e-6:
+                        ax = (vx / l, vy / l, vz / l)
+                elif hasattr(view, "getCameraNode"):
+                    cam = view.getCameraNode()
+                    q = cam.orientation.getValue().getValue()
+                    rot = App.Rotation(q[0], q[1], q[2], q[3])
+                    z_cam = rot.multVec(App.Vector(0.0, 0.0, 1.0))
+                    ax = kinematics._v_norm((float(z_cam.x), float(z_cam.y), float(z_cam.z)))
+        except Exception:
+            ax = (0.0, 0.0, 1.0)
+    if as_vector and App is not None:
+        return App.Vector(ax[0], ax[1], ax[2])
+    return ax
 
 
 def get_feedrate_mm_min(obj, default=400.0):
@@ -454,14 +506,36 @@ def compute_tilted_stock_zmax(stock_corners, a_deg, b_deg, c_deg, pivot_len=0.0,
     return max_z
 
 
+def build_obstacle_cache_signature(targets, parent_job=None, extra_key=None):
+    """Build a hashable signature of selected targets & Job.Model bounds for obstacle mesh caching."""
+    t_sig = tuple((getattr(p, "Name", id(p)), sn) for p, sn, _ in targets)
+    m_sig = []
+    try:
+        m_grp = getattr(getattr(parent_job, "Model", None), "Group", None) or []
+        for mobj in m_grp:
+            sh = getattr(mobj, "Shape", None)
+            if sh is not None:
+                bb = sh.BoundBox
+                m_sig.append((
+                    getattr(mobj, "Name", id(mobj)),
+                    len(getattr(sh, "Faces", ())),
+                    round(float(bb.XMin), 2), round(float(bb.XMax), 2),
+                    round(float(bb.YMin), 2), round(float(bb.YMax), 2),
+                    round(float(bb.ZMin), 2), round(float(bb.ZMax), 2),
+                ))
+    except Exception:
+        pass
+    return (t_sig, tuple(m_sig), extra_key)
+
+
 def _iter_obstacle_faces(targets, job=None):
     """Yield (solid_shape, face) for every non-selected face across target parents and Job.Model bodies.
 
     Automatically deduplicates FreeCAD CAM Model clones of selected parent solids so:
-      - Selected target faces never self-collide against their CAM Model clone.
-      - Non-selected faces of target solids are never tessellated twice.
-      - Other solids in Job.Model (multi-body assemblies, fixtures, or real parts underneath
-        a helper drive surface) ARE included in full as collision obstacles.
+    - Selected target faces never self-collide against their CAM Model clone.
+    - Non-selected faces of target solids are never tessellated twice.
+    - Other solids in Job.Model (multi-body assemblies, fixtures, or real parts underneath
+      a helper drive surface) ARE included in full as collision obstacles.
     """
     selected_by_parent = {}
     for parent_obj, sname, _ in targets:
@@ -565,27 +639,128 @@ def build_obstacle_triangles(targets, job=None, deflection=0.2, include_normals=
     return out
 
 
-def build_obstacle_point_cloud(targets, job=None, deflection=0.4):
-    """Tessellate obstacle faces across parent solids and Job.Model into an (N, 3) float32 cloud."""
-    if not targets:
-        return np.empty((0, 3), dtype=np.float32)
+def build_tri_spatial_grid(tri_data, pad_r=0.0, crop_min=None, crop_max=None, cell_size=None):
+    """Crop tri_data to optional AABB and index triangles into a fast 3D uniform spatial grid.
 
-    pts_list = []
-    defl = float(deflection)
-    for _, f in _iter_obstacle_faces(targets, job=job):
-        try:
-            verts, tris = f.tessellate(defl)
-            if not verts:
-                continue
-            arr = np.array([(v.x, v.y, v.z) for v in verts], dtype=np.float32)
-            pts_list.append(arr)
-            if tris:
-                t_idx = np.array(tris, dtype=np.int32)
-                centroids = arr[t_idx].mean(axis=1)
-                pts_list.append(centroids)
-        except Exception:
-            pass
+    - pad_r > 0: inserts each triangle padded by pad_r so point-radius queries (r <= pad_r)
+      resolve via a single O(1) dict lookup (used by op_surface ball-gouge checks).
+    - pad_r == 0: inserts exact triangle AABBs for general AABB queries via query_tri_grid_aabb()
+      (used by op_swarf flat-endmill cylinder/floor checks).
+    - Huge triangles spanning >16 cells (e.g. wide base plates) stay in a tiny `_large` array
+      so grid construction stays <15 ms even on dense multi-body solids.
+    """
+    if tri_data is None:
+        return None
+    bmin = tri_data["bmin"]
+    bmax = tri_data["bmax"]
+    if bmin.shape[0] == 0:
+        return None
 
-    if not pts_list:
-        return np.empty((0, 3), dtype=np.float32)
-    return np.concatenate(pts_list, axis=0).astype(np.float32)
+    r = max(0.0, float(pad_r))
+    if crop_min is not None and crop_max is not None:
+        mask = (
+            (bmax[:, 0] >= crop_min[0]) & (bmin[:, 0] <= crop_max[0])
+            & (bmax[:, 1] >= crop_min[1]) & (bmin[:, 1] <= crop_max[1])
+            & (bmax[:, 2] >= crop_min[2]) & (bmin[:, 2] <= crop_max[2])
+        )
+        if not np.any(mask):
+            return None
+        ta = np.ascontiguousarray(tri_data["a"][mask])
+        tb = np.ascontiguousarray(tri_data["b"][mask])
+        tc = np.ascontiguousarray(tri_data["c"][mask])
+        tn = np.ascontiguousarray(tri_data["n"][mask]) if tri_data.get("n") is not None else None
+        bmin = np.ascontiguousarray(bmin[mask])
+        bmax = np.ascontiguousarray(bmax[mask])
+    else:
+        ta, tb, tc = tri_data["a"], tri_data["b"], tri_data["c"]
+        tn = tri_data.get("n")
+
+    cell_sz = float(cell_size) if (cell_size is not None and float(cell_size) > 0.5) else max(r * 2.5, 5.0)
+    inv_c = 1.0 / cell_sz
+    c0 = np.floor((bmin - r) * inv_c).astype(np.int32)
+    c1 = np.floor((bmax + r) * inv_c).astype(np.int32)
+    spans = (c1[:, 0] - c0[:, 0] + 1) * (c1[:, 1] - c0[:, 1] + 1) * (c1[:, 2] - c0[:, 2] + 1)
+    large_idxs = np.where(spans > 16)[0].astype(np.int32)
+    small_idxs = np.where(spans <= 16)[0]
+
+    grid = {}
+    for idx in small_idxs:
+        ii = int(idx)
+        x0, y0, z0 = int(c0[ii, 0]), int(c0[ii, 1]), int(c0[ii, 2])
+        x1, y1, z1 = int(c1[ii, 0]), int(c1[ii, 1]), int(c1[ii, 2])
+        for ix in range(x0, x1 + 1):
+            for iy in range(y0, y1 + 1):
+                for iz in range(z0, z1 + 1):
+                    key = (ix, iy, iz)
+                    lst = grid.get(key)
+                    if lst is None:
+                        grid[key] = [ii]
+                    else:
+                        lst.append(ii)
+
+    grid_packed = {k: np.array(v, dtype=np.int32) for k, v in grid.items()}
+    return {
+        "a": ta,
+        "b": tb,
+        "c": tc,
+        "n": tn,
+        "bmin": bmin,
+        "bmax": bmax,
+        "_grid": grid_packed,
+        "_grid_inv": inv_c,
+        "_grid_pad": r,
+        "_large": large_idxs,
+    }
+
+
+def query_tri_grid_aabb(tri_data, qmin, qmax):
+    """Return int32 array of triangle indices overlapping AABB [qmin, qmax] using spatial grid if present."""
+    if tri_data is None:
+        return np.empty((0,), dtype=np.int32)
+    bmin = tri_data["bmin"]
+    bmax = tri_data["bmax"]
+    if bmin.shape[0] == 0:
+        return np.empty((0,), dtype=np.int32)
+
+    q0x, q0y, q0z = float(qmin[0]), float(qmin[1]), float(qmin[2])
+    q1x, q1y, q1z = float(qmax[0]), float(qmax[1]), float(qmax[2])
+
+    grid = tri_data.get("_grid")
+    if grid is not None:
+        inv_c = float(tri_data["_grid_inv"])
+        x0 = int(math.floor(q0x * inv_c))
+        x1 = int(math.floor(q1x * inv_c))
+        y0 = int(math.floor(q0y * inv_c))
+        y1 = int(math.floor(q1y * inv_c))
+        z0 = int(math.floor(q0z * inv_c))
+        z1 = int(math.floor(q1z * inv_c))
+
+        chunks = []
+        if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) <= 128:
+            for ix in range(x0, x1 + 1):
+                for iy in range(y0, y1 + 1):
+                    for iz in range(z0, z1 + 1):
+                        arr = grid.get((ix, iy, iz))
+                        if arr is not None:
+                            chunks.append(arr)
+            large = tri_data["_large"]
+            if large.size > 0:
+                chunks.append(large)
+            if not chunks:
+                return np.empty((0,), dtype=np.int32)
+            cands = chunks[0] if len(chunks) == 1 else np.unique(np.concatenate(chunks))
+            cb0 = bmin[cands]
+            cb1 = bmax[cands]
+            mask = (
+                (cb1[:, 0] >= q0x) & (cb0[:, 0] <= q1x)
+                & (cb1[:, 1] >= q0y) & (cb0[:, 1] <= q1y)
+                & (cb1[:, 2] >= q0z) & (cb0[:, 2] <= q1z)
+            )
+            return cands[mask]
+
+    mask = (
+        (bmax[:, 0] >= q0x) & (bmin[:, 0] <= q1x)
+        & (bmax[:, 1] >= q0y) & (bmin[:, 1] <= q1y)
+        & (bmax[:, 2] >= q0z) & (bmin[:, 2] <= q1z)
+    )
+    return np.flatnonzero(mask).astype(np.int32)

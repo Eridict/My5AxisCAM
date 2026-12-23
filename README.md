@@ -1,10 +1,10 @@
-# My5AxisCAM v2.6.1 — 4/5-Axis CAM Addon for FreeCAD
+# My5AxisCAM v2.6.2 — 4/5-Axis CAM Addon for FreeCAD
 
 A portable 4-axis and 5-axis CAM addon and real-time stock simulator for **FreeCAD 26.3+**. Built for hobby and prosumer non-TCP / non-RTCP machines (such as **grblHAL / Flexi-HAL**) where inverse kinematics are calculated directly in the generated G-code—no external `pip` packages or custom commercial post-processor required.
 
 > **Important Notice (Scope & Testing Status):** This addon is shared as-is and was built specifically for the machine setups it targets (**non-TCP / non-RTCP right-hand 5-Axis `A/C` and 4-Axis `A`/`B` setups**, such as grblHAL / Flexi-HAL). **Post-processing has not been fully tested across controllers or post-processors yet.** Always inspect your posted G-code, verify toolpaths in **5X Sim** (including loading the posted `.nc` file), and run an air-cut before machining real material.
 
-> Only tested on linux with AppImage, should work the same on other platforms but I make no promises. 
+> Only tested on linux with AppImage, should work the same on other platforms but I make no promises.
 
 > Code in repo may change without notice every 5 seconds because that's why, you will only notice by UI changing or checking changelog or this readme version naming.
 
@@ -48,9 +48,9 @@ Once installed, a **My 5-Axis CAM** toolbar appears automatically inside FreeCAD
 
 
 ### 5X Swarf — Side-Wall Milling
-- Cuts flat, tapered, and smoothly curved walls using the side of an endmill.
-- Supports **Single Finish**, **Radial Peel** (auto-detecting outer stock thickness), and **Axial Stepdown** (top-to-bottom ramped passes).
-- Automatically chains tangent walls (including filleted corners), keeps flat walls as clean straight moves, lifts the cutter clear of joined floors/hubs, and warns if a selected face is too doubly-curved for flank milling.
+- Cuts flat, tapered, and smoothly curved walls (including horizontal and tilted side pockets) using the side of an endmill, automatically inferring the feature axis and open-air entry direction.
+- Supports **Single Finish**, **Radial Peel** (with optional auto-detected outer stock for external walls, manual side stock, and automatic concave corner bowtie trimming), and **Axial Stepdown** (top-to-bottom tool-axis layers clipped to wall height).
+- Automatically chains tangent walls (including filleted corners), enters closed loops at safe flat-wall midpoints with obstacle-checked lead-in/out, keeps flat walls as clean straight `G94` moves, lifts the cutter clear of joined floors/hubs, and warns if a selected face is too doubly-curved for flank milling.
 
 ### 3+2 Pos — Multi-Plane Indexed Milling & OCL 3D Surface
 - Tilts angled faces flat for FreeCAD's native **Pocket**, **3D Pocket**, **Profile**, **MillFace**, **Adaptive**, **Helix**, **Slot**, **Drilling**, **Thread Milling**, **Deburr**, and **Engrave** operations, or runs direct **3D Surface (OCL)** drop-cutter roughing and finishing (**Flat**, **Ball**, or **Bullnose**) with per-XY rotated stock clipping and full `Job.Model` collision lifting.
@@ -58,9 +58,9 @@ Once installed, a **My 5-Axis CAM** toolbar appears automatically inside FreeCAD
 - Carries cutting settings from Plane 1 to Planes 2..N, previews 2.5D toolpaths live on angled faces while editing, and supports **Polar Pattern** around the rotary axis with direct double-click editing from the Job tree.
 
 ### 5X Surf (Exp) — 3D Ball-Nose Surfacing
-- Point-mills compound curves, sculpted crowns, and impeller blades with a **Ball-Nose** endmill using **Surface Flowlines**, **Stitched Plane Slices** (bridging multi-face seams and fillets), or optional **OpenCamLib Drop-Cutter**.
-- Offers **Lead & Side Tilt**, **Radial From Axis**, **Fixed World Tilt**, and **Camera View (Start Angle + Auto-Avoid)** with adjustable **Camera Blend (`0–100%`)** to bias continuous 5-axis motion toward your captured viewport angle while staying on the preferred trunnion side.
-- Includes **Multi-Pass 3D Roughing** (stepping outward along collision-free tool axes with box or cylindrical stock air-cut trimming), **Polar Pattern**, root-fillet protection, full `Job.Model` shank collision avoidance, and a live **Porcupine Tool-Axis Preview** right in the 3D view.
+- Point-mills compound curves, sculpted crowns, and impeller blades with a **Ball-Nose** endmill using **Surface Flowlines**, **Stitched Plane Slices** (bridging multi-face seams, fillets, and aligned closed waterlines), or optional **OpenCamLib Drop-Cutter**.
+- Offers **Lead & Side Tilt**, **Radial From Axis**, **Fixed World Tilt**, and **Camera View / Focal Point** with adjustable **Camera Blend (`0–100%`)** and **Focus Distance** (`0 mm` parallel, `+mm` aim inward through pocket/hole openings, `-mm` fan outward around bosses).
+- Includes **Multi-Pass 3D Roughing** (stepping outward along each station's tool axis with box or cylindrical stock air-cut trimming), **Polar Pattern**, root-fillet protection, read-only `Job.Model` shank collision diagnostics (Report View warnings + Red needles), and a live **Porcupine Tool-Axis Preview** (with focal-point crosshair) right in the 3D view.
 
 https://github.com/user-attachments/assets/7e7c99f8-2173-415f-9f49-ce767d85f1ee
 

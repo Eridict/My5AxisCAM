@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.1 3+2 Indexed Auto-Positional & OCL 3D Surface Operation (Multi-Plane Auto-Grouping, Camera-View OCL Alignment, Direct OCL Flat/Ball/Bullnose, Live Visual Preview, Stock-Swing Safe Retract)."""
+"""My5AxisCAM v2.6.2 3+2 Indexed Auto-Positional & OCL 3D Surface Operation (Multi-Plane Auto-Grouping, Camera-View OCL Alignment, Direct OCL Flat/Ball/Bullnose, Live Visual Preview, Stock-Swing Safe Retract)."""
 
 import math
 import numpy as np
@@ -644,25 +644,6 @@ class _BaseOpPreviewWatcher(QtCore.QObject):
         self.deleteLater()
 
 
-def _compute_rotated_stock_z_bounds(job, rot, pivot_len=0.0):
-    """Return (z_min, z_max) of Job.Stock's 8 corners after applying pivot-aware alignment Rotation."""
-    if not job or not hasattr(job, "Stock") or not job.Stock or not hasattr(job.Stock, "Shape"):
-        return None, None
-    try:
-        bb = job.Stock.Shape.BoundBox
-        if bb.XLength < 0.1 or bb.YLength < 0.1 or bb.ZLength < 0.1:
-            return None, None
-        p = float(pivot_len)
-        zs = []
-        for x in (bb.XMin, bb.XMax):
-            for y in (bb.YMin, bb.YMax):
-                for z in (bb.ZMin, bb.ZMax):
-                    zs.append(rot.multVec(App.Vector(x, y, z + p)).z - p)
-        return min(zs), max(zs)
-    except Exception:
-        return None, None
-
-
 def _apply_rotated_depths_and_heights(op, start_z, final_z, job):
     """Clear FreeCAD's unrotated OpStartDepth/OpFinalDepth expressions and apply rotated Z depths & heights."""
     if op is None:
@@ -1088,28 +1069,18 @@ def _detect_ocl_cutter_from_tc(tc):
 
     cutter_kind is one of: 'Flat', 'Ball', 'Bullnose'.
     """
-    dia = 6.0
-    kind = "Flat"
-    corner_rad = 0.0
-    if tc is None:
-        return dia, kind, corner_rad
+    rad, is_ball, t_lbl = cam_common.inspect_tool_controller(tc, default_rad=3.0)
+    if rad <= 0.025:
+        rad = 3.0
+    dia = 2.0 * rad
+    if is_ball:
+        return dia, "Ball", rad
 
-    tool = getattr(tc, "Tool", None)
+    tool = getattr(tc, "Tool", None) if tc is not None else None
     if tool is None:
-        return dia, kind, corner_rad
+        return dia, "Flat", 0.0
 
-    if hasattr(tool, "Diameter"):
-        v = _get_qty_value(tool.Diameter, 6.0)
-        if v > 0.05:
-            dia = v
-    rad = 0.5 * dia
-
-    sname = str(getattr(tool, "ShapeName", "")).lower()
-    t_lbl = str(getattr(tool, "Label", getattr(tool, "Name", ""))).lower()
-    t_type = str(getattr(tool, "ToolType", "")).lower()
-    tc_lbl = str(getattr(tc, "Label", getattr(tc, "Name", ""))).lower()
-    combined = f"{sname} {t_lbl} {t_type} {tc_lbl}"
-
+    corner_rad = 0.0
     if hasattr(tool, "CornerRadius"):
         cr = _get_qty_value(tool.CornerRadius, 0.0)
         if 1e-4 < cr < rad - 1e-4:
@@ -1123,18 +1094,16 @@ def _detect_ocl_cutter_from_tc(tc):
         if 1e-4 < tr < rad - 1e-4:
             corner_rad = tr
 
-    if "ball" in combined:
-        kind = "Ball"
-        corner_rad = rad
-    elif "bull" in combined or "torus" in combined or corner_rad > 1e-4:
-        kind = "Bullnose"
+    combined = (
+        f"{getattr(tool, 'ShapeName', '')} {t_lbl} "
+        f"{getattr(tool, 'ToolType', '')} {getattr(tc, 'Label', getattr(tc, 'Name', ''))}"
+    ).lower()
+    if "bull" in combined or "torus" in combined or corner_rad > 1e-4:
         if corner_rad <= 1e-4:
             corner_rad = min(0.5, rad * 0.25)
-    else:
-        kind = "Flat"
-        corner_rad = 0.0
+        return dia, "Bullnose", corner_rad
 
-    return dia, kind, corner_rad
+    return dia, "Flat", 0.0
 
 
 def _resolve_ocl_cutter_info(obj):
@@ -1936,7 +1905,10 @@ def _generate_indexed_ocl_path(obj):
     min_cut_z = 1e9
     level_counter = 0
 
-    _, rot_stock_zmax = _compute_rotated_stock_z_bounds(parent_job, rot, pivot_len=pivot_len)
+    stock_corners = cam_common.get_stock_corners(parent_job)
+    rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
+        stock_corners, angle_a, angle_b, angle_c, pivot_len=pivot_len, machine_mode=machine_mode
+    )
 
     for d_idx, cur_dir in enumerate(eff_dirs):
         dx_req = sample_int if cur_dir == "X" else stepover
@@ -2020,7 +1992,6 @@ def _generate_indexed_ocl_path(obj):
         }
 
     safe_off, _ = _get_setup_offsets(parent_job)
-    stock_corners = cam_common.get_stock_corners(parent_job)
     stock_swing_z = cam_common.compute_stock_swing_clearance(stock_corners, pivot_len=pivot_len, margin=5.0, min_clearance=50.0)
     approach_z = max(
         float(getattr(obj, "SafeHeight", 20.0)),
@@ -2256,17 +2227,6 @@ class IndexOCLDialog(QtWidgets.QDialog):
         tabs = QtWidgets.QTabWidget()
         layout.addWidget(tabs)
 
-        def _pair(w1, lbl2, w2):
-            rw = QtWidgets.QWidget()
-            hl = QtWidgets.QHBoxLayout(rw)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setSpacing(6)
-            hl.addWidget(w1, 1)
-            l2 = QtWidgets.QLabel(lbl2)
-            hl.addWidget(l2)
-            hl.addWidget(w2, 1)
-            return rw, l2
-
         # --- TAB 1: CUTTING ---
         tab_cut = QtWidgets.QWidget()
         cut_layout = QtWidgets.QVBoxLayout(tab_cut)
@@ -2288,7 +2248,7 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.cr_spin.setDecimals(2)
         self.cr_spin.setSuffix(" mm")
         self.cr_spin.setValue(float(getattr(obj, "CornerRadius", 0.5)))
-        self.cutter_row, self.cr_lbl = _pair(self.cutter_type_cb, "Corner R:", self.cr_spin)
+        self.cutter_row, self.cr_lbl = ui_helpers.make_pair_row(self.cutter_type_cb, "Corner R:", self.cr_spin)
         self.cut_form.addRow("OCL Cutter:", self.cutter_row)
 
         self.cutter_info_lbl = QtWidgets.QLabel("")
@@ -2322,7 +2282,7 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.sample_spin.setSingleStep(0.1)
         self.sample_spin.setSuffix(" mm")
         self.sample_spin.setValue(float(getattr(obj, "SampleInterval", 1.0)))
-        self.spacing_row, _ = _pair(self.stepover_spin, "Sample:", self.sample_spin)
+        self.spacing_row, _ = ui_helpers.make_pair_row(self.stepover_spin, "Sample:", self.sample_spin)
         self.cut_form.addRow("Stepover:", self.spacing_row)
 
         self.stepdown_spin = QtWidgets.QDoubleSpinBox()
@@ -2338,7 +2298,7 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.allow_spin.setSingleStep(0.1)
         self.allow_spin.setSuffix(" mm")
         self.allow_spin.setValue(float(getattr(obj, "StockAllowance", 0.0)))
-        self.depth_row, self.sd_pair_lbl = _pair(self.allow_spin, "Z Stepdown:", self.stepdown_spin)
+        self.depth_row, self.sd_pair_lbl = ui_helpers.make_pair_row(self.allow_spin, "Z Stepdown:", self.stepdown_spin)
         self.cut_form.addRow("Stock to Leave:", self.depth_row)
 
         self.bmode_cb = QtWidgets.QComboBox()
@@ -2375,7 +2335,7 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.safe_spin.setDecimals(2)
         self.safe_spin.setSuffix(" mm")
         self.safe_spin.setValue(float(getattr(obj, "SafeHeight", 20.0)))
-        self.heights_row, _ = _pair(self.clear_spin, "Safe Z:", self.safe_spin)
+        self.heights_row, _ = ui_helpers.make_pair_row(self.clear_spin, "Safe Z:", self.safe_spin)
         self.cut_form.addRow("Clearance Z:", self.heights_row)
 
         self.polar_cb = QtWidgets.QCheckBox("Polar Pattern (Around Rotary Axis)")
@@ -2390,7 +2350,7 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.polar_span_spin.setDecimals(1)
         self.polar_span_spin.setSuffix(" deg")
         self.polar_span_spin.setValue(float(getattr(obj, "PolarSpan", 360.0)))
-        self.polar_row, _ = _pair(self.polar_count_spin, "Span:", self.polar_span_spin)
+        self.polar_row, _ = ui_helpers.make_pair_row(self.polar_count_spin, "Span:", self.polar_span_spin)
         self.cut_form.addRow("Pattern Copies:", self.polar_row)
 
         self.polar_info_lbl = QtWidgets.QLabel("")
@@ -2837,7 +2797,10 @@ def _create_indexed_ocl_ops(
         op_obj = doc.addObject("Path::FeaturePython", lbl.replace(" ", "_"))
         op_obj.Label = lbl
 
-        _, rot_stock_zmax = _compute_rotated_stock_z_bounds(job, grp["rot"], pivot_len=pivot_len)
+        rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
+            stock_corners, grp["angle_a"], grp.get("angle_b", 0.0), grp["angle_c"],
+            pivot_len=pivot_len, machine_mode=machine_mode,
+        )
         safe_z = round((rot_stock_zmax + 5.0) if rot_stock_zmax is not None else 25.0, 2)
         clear_z = round(max(50.0, stock_swing_z, safe_z + 5.0), 2)
         is_last = (idx_g == len(groups) - 1)
@@ -2903,33 +2866,8 @@ def _snap_angle(deg, snap_deg):
 
 
 def _get_camera_spindle_axis():
-    """Return unit world vector pointing from the part toward the active 3D viewport camera.
-
-    Looking straight down the desired spindle approach direction means the outward tool axis
-    (+Z in the indexed plane) is the opposite of FreeCAD's ActiveView.getViewDirection().
-    """
-    if not App.GuiUp:
-        return App.Vector(0.0, 0.0, 1.0)
-    try:
-        view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
-        if view is None:
-            return App.Vector(0.0, 0.0, 1.0)
-        if hasattr(view, "getViewDirection"):
-            vdir = App.Vector(view.getViewDirection())
-            if vdir.Length > 1e-6:
-                vdir.normalize()
-                return vdir * -1.0
-        if hasattr(view, "getCameraNode"):
-            cam = view.getCameraNode()
-            q = cam.orientation.getValue().getValue()
-            rot = App.Rotation(q[0], q[1], q[2], q[3])
-            z_cam = App.Vector(rot.multVec(App.Vector(0.0, 0.0, 1.0)))
-            if z_cam.Length > 1e-6:
-                z_cam.normalize()
-                return z_cam
-    except Exception:
-        pass
-    return App.Vector(0.0, 0.0, 1.0)
+    """Return unit world vector pointing from the part toward the active 3D viewport camera."""
+    return cam_common.get_camera_spindle_axis(as_vector=True)
 
 
 def _solve_camera_alignment(
@@ -3354,8 +3292,9 @@ class MultiPositionalQueue(QtCore.QObject):
         self.current_idx = 0
         self.created_ops = []
         self.shared_params = {}
+        self.stock_corners = cam_common.get_stock_corners(job)
         self.stock_swing_z = cam_common.compute_stock_swing_clearance(
-            cam_common.get_stock_corners(job), pivot_len=self.pivot_len, margin=5.0, min_clearance=50.0
+            self.stock_corners, pivot_len=self.pivot_len, margin=5.0, min_clearance=50.0
         )
 
         # Active step state
@@ -3414,7 +3353,10 @@ class MultiPositionalQueue(QtCore.QObject):
         compound = Part.makeCompound(baked_all)
         self.active_z_max = compound.BoundBox.ZMax
         self.active_final_z = compound.BoundBox.ZMin
-        _, rot_stock_zmax = _compute_rotated_stock_z_bounds(self.job, grp["rot"], pivot_len=self.pivot_len)
+        rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
+            self.stock_corners, grp["angle_a"], grp.get("angle_b", 0.0), grp["angle_c"],
+            pivot_len=self.pivot_len, machine_mode=self.machine_mode,
+        )
         if self.op_type == "Deburr":
             self.active_start_z = self.active_z_max
         elif rot_stock_zmax is not None:
@@ -3633,8 +3575,8 @@ _last_return_to_zero = True
 _last_camera_snap = 5.0
 
 
-def _detect_selection_alignment_default(sel):
-    """Default to 'camera' only when selection consists purely of freeform/non-planar faces."""
+def _classify_selection_geometry(sel):
+    """Classify selected sub-objects into (has_planar, has_cyl, has_freeform, has_edges)."""
     has_planar = False
     has_cyl = False
     has_freeform = False
@@ -3660,7 +3602,12 @@ def _detect_selection_alignment_default(sel):
                         has_planar = True
                     else:
                         has_freeform = True
+    return has_planar, has_cyl, has_freeform, has_edges
 
+
+def _detect_selection_alignment_default(sel):
+    """Default to 'camera' only when selection consists purely of freeform/non-planar faces."""
+    has_planar, has_cyl, has_freeform, has_edges = _classify_selection_geometry(sel)
     if has_freeform and not has_planar and not has_cyl and not has_edges:
         return "camera"
     return "auto"
@@ -3948,28 +3895,7 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
 
     def _auto_select_best_default_op(self):
         """Auto-suggest 3D Surface (OCL) for freeform faces, Helix for bores, or Deburr for edges."""
-        has_cyl = False
-        has_planar = False
-        has_freeform = False
-        has_edges = False
-        for s in self.sel:
-            for sub_obj in getattr(s, "SubObjects", []):
-                stype = getattr(sub_obj, "ShapeType", "")
-                if stype == "Edge":
-                    has_edges = True
-                elif stype == "Face":
-                    if _is_cylinder_or_cone_surface(sub_obj):
-                        has_cyl = True
-                    else:
-                        surf = getattr(sub_obj, "Surface", None)
-                        plane_cls = getattr(Part, "Plane", None)
-                        is_plane = (plane_cls is not None and isinstance(surf, plane_cls)) or (
-                            type(surf).__name__ == "Plane"
-                        )
-                        if is_plane:
-                            has_planar = True
-                        else:
-                            has_freeform = True
+        has_planar, has_cyl, has_freeform, has_edges = _classify_selection_geometry(self.sel)
         if has_freeform and not has_planar and not has_cyl and not has_edges:
             idx = self.op_cb.findText("3D Surface (OCL)")
             if idx >= 0:

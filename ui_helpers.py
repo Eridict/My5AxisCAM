@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Shared Non-Modal Dialog Manager, Tool Controller Picker & Interactive Face Picker for My5AxisCAM v2.6.1."""
+"""Shared Non-Modal Dialog Manager, Form Layout Helpers, Tool Controller Picker & Interactive Face Picker for My5AxisCAM v2.6.2."""
 
 try:
     import FreeCAD as App
@@ -95,30 +95,30 @@ def set_form_row_visible(form, field_widget, visible):
         lbl.setVisible(vis)
 
 
+def make_pair_row(w1, lbl2_text, w2):
+    """Build a compact horizontal QWidget pairing [w1 | lbl2_text | w2] for QFormLayout rows."""
+    row = QtWidgets.QWidget()
+    hl = QtWidgets.QHBoxLayout(row)
+    hl.setContentsMargins(0, 0, 0, 0)
+    hl.setSpacing(6)
+    hl.addWidget(w1, 1)
+    l2 = QtWidgets.QLabel(lbl2_text)
+    hl.addWidget(l2)
+    hl.addWidget(w2, 1)
+    return row, l2
+
+
 def describe_tool_controller(tc):
     """Return (display_label, is_ball_detected) for a FreeCAD ToolController."""
     if tc is None:
         return "(None — fallback radius)", False
     tc_lbl = str(getattr(tc, "Label", getattr(tc, "Name", "ToolController")))
-    t = getattr(tc, "Tool", None)
-    is_ball = False
-    dia_str = ""
-    if t is not None:
-        if hasattr(t, "Diameter"):
-            try:
-                dia = float(t.Diameter.Value)
-            except AttributeError:
-                dia = float(t.Diameter)
-            dia_str = f"Ø{dia:.2f} mm"
-        shape_name = str(getattr(t, "ShapeName", "")).lower()
-        t_lbl = str(getattr(t, "Label", getattr(t, "Name", ""))).lower()
-        t_type = str(getattr(t, "ToolType", "")).lower()
-        if "ball" in shape_name or "ball" in t_lbl or "ball" in t_type or "ball" in tc_lbl.lower():
-            is_ball = True
+    rad, is_ball, _ = cam_common.inspect_tool_controller(tc, default_rad=0.0)
+    dia_str = f"Ø{2.0 * rad:.2f} mm" if rad > 1e-6 else ""
     kind = "Ball" if is_ball else "Flat/Other"
     if dia_str:
-        return f"{tc_lbl}  [{dia_str} — {kind}]", is_ball
-    return f"{tc_lbl}  [{kind}]", is_ball
+        return f"{tc_lbl} [{dia_str} — {kind}]", is_ball
+    return f"{tc_lbl} [{kind}]", is_ball
 
 
 def populate_tool_controller_combo(combo, obj):

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.1 Real-Time 4/5-Axis SDF + Surface Nets Simulator (Per-Chunk Coin3D, CAD Gouge/Stock Heatmap, Live Color/Transparency, Ball/Flat, G0 Crash & .nc Loader)."""
+"""My5AxisCAM v2.6.2 Real-Time 4/5-Axis SDF + Surface Nets Simulator (Per-Chunk Coin3D, CAD Gouge/Stock Heatmap, Live Color/Transparency, Ball/Flat, G0 Crash & .nc Loader)."""
 
 import math
 import os
@@ -28,16 +28,10 @@ from kinematics import inverse_machine_pose
 
 
 def _detect_is_ball_tool(tc, op_name=""):
-    if tc is not None and hasattr(tc, "Tool") and tc.Tool is not None:
-        t = tc.Tool
-        sname = str(getattr(t, "ShapeName", "")).lower()
-        lbl = str(getattr(t, "Label", getattr(t, "Name", ""))).lower()
-        ttype = str(getattr(t, "ToolType", "")).lower()
-        if "ball" in sname or "ball" in lbl or "ball" in ttype:
-            return True
-    if "surface" in str(op_name).lower():
+    _, is_ball, _ = cam_common.inspect_tool_controller(tc, default_rad=2.5)
+    if is_ball:
         return True
-    return False
+    return "surface" in str(op_name).lower()
 
 
 # =============================================================================
@@ -168,21 +162,153 @@ def _emit_canned_drill_moves(
     cur["Z"] = ret_z
 
 
+class _GCodeMotionDecoder:
+    """Shared modal G-code & FreeCAD Path.Command decoder (G0/G1/G2/G3 + G73/G81/G82/G83)."""
+
+    def __init__(self, step_mm=0.5):
+        self.step_mm = float(step_mm)
+        self.moves = []
+        self.cur = {"X": 0.0, "Y": 0.0, "Z": 50.0, "A": 0.0, "B": 0.0, "C": 0.0}
+        self.modal_g = 0
+        self.abs_mode = True
+        self.return_mode = 98
+        self.canned_init_z = 50.0
+        self.canned_r = 5.0
+        self.canned_z = 0.0
+        self.canned_q = 0.0
+
+    def reset_op_modal(self):
+        """Reset per-operation modal cycle state while retaining machine axis position."""
+        self.modal_g = 0
+        self.abs_mode = True
+        self.return_mode = 98
+        self.canned_init_z = self.cur["Z"]
+        self.canned_r = self.cur["Z"]
+        self.canned_z = self.cur["Z"]
+        self.canned_q = 0.0
+
+    def process_block(self, g_codes, coords, ijk, extra, tool_rad, is_ball, op_label, line_no):
+        prev_modal = self.modal_g
+        for g in g_codes:
+            if g in (0, 1, 2, 3):
+                self.modal_g = g
+            elif g in (73, 81, 82, 83):
+                if prev_modal not in (73, 81, 82, 83):
+                    self.canned_init_z = self.cur["Z"]
+                self.modal_g = g
+            elif g == 80:
+                self.modal_g = 0
+            elif g == 90:
+                self.abs_mode = True
+            elif g == 91:
+                self.abs_mode = False
+            elif g in (98, 99):
+                self.return_mode = g
+
+        if self.modal_g in (73, 81, 82, 83):
+            if "R" in extra:
+                self.canned_r = extra["R"] if self.abs_mode else (self.cur["Z"] + extra["R"])
+            if "Q" in extra:
+                self.canned_q = abs(extra["Q"])
+            if "Z" in coords:
+                self.canned_z = coords["Z"] if self.abs_mode else (self.cur["Z"] + coords["Z"])
+            if any(k in coords for k in ("X", "Y", "Z")) or any(g in (73, 81, 82, 83) for g in g_codes):
+                tx = (coords["X"] if self.abs_mode else (self.cur["X"] + coords["X"])) if "X" in coords else self.cur["X"]
+                ty = (coords["Y"] if self.abs_mode else (self.cur["Y"] + coords["Y"])) if "Y" in coords else self.cur["Y"]
+                _emit_canned_drill_moves(
+                    self.moves,
+                    self.cur,
+                    tx,
+                    ty,
+                    self.canned_z,
+                    self.canned_r,
+                    self.modal_g,
+                    self.canned_q,
+                    self.return_mode,
+                    self.canned_init_z,
+                    tool_rad,
+                    is_ball,
+                    op_label,
+                    line_no,
+                )
+            return
+
+        if not coords and not ijk:
+            return
+
+        nxt = dict(self.cur)
+        for axis, val in coords.items():
+            nxt[axis] = val if self.abs_mode else (self.cur[axis] + val)
+
+        if self.modal_g in (2, 3) and ("I" in ijk or "J" in ijk):
+            arc_pts = _linearize_arc_xy(
+                self.cur["X"],
+                self.cur["Y"],
+                self.cur["Z"],
+                nxt["X"],
+                nxt["Y"],
+                nxt["Z"],
+                ijk.get("I", 0.0),
+                ijk.get("J", 0.0),
+                cw=(self.modal_g == 2),
+                step_mm=self.step_mm,
+            )
+            px0, py0, pz0 = self.cur["X"], self.cur["Y"], self.cur["Z"]
+            for px1, py1, pz1 in arc_pts:
+                self.moves.append(
+                    {
+                        "is_rapid": False,
+                        "x0": px0,
+                        "y0": py0,
+                        "z0": pz0,
+                        "a0": self.cur["A"],
+                        "b0": self.cur["B"],
+                        "c0": self.cur["C"],
+                        "x1": px1,
+                        "y1": py1,
+                        "z1": pz1,
+                        "a1": nxt["A"],
+                        "b1": nxt["B"],
+                        "c1": nxt["C"],
+                        "tool_rad": tool_rad,
+                        "is_ball": bool(is_ball),
+                        "op_label": op_label,
+                        "line_no": line_no,
+                    }
+                )
+                px0, py0, pz0 = px1, py1, pz1
+        else:
+            self.moves.append(
+                {
+                    "is_rapid": (self.modal_g == 0),
+                    "x0": self.cur["X"],
+                    "y0": self.cur["Y"],
+                    "z0": self.cur["Z"],
+                    "a0": self.cur["A"],
+                    "b0": self.cur["B"],
+                    "c0": self.cur["C"],
+                    "x1": nxt["X"],
+                    "y1": nxt["Y"],
+                    "z1": nxt["Z"],
+                    "a1": nxt["A"],
+                    "b1": nxt["B"],
+                    "c1": nxt["C"],
+                    "tool_rad": tool_rad,
+                    "is_ball": bool(is_ball),
+                    "op_label": op_label,
+                    "line_no": line_no,
+                }
+            )
+        self.cur = nxt
+
+
 def parse_nc_file(filepath, default_tool_rad=2.5, default_is_ball=False, step_mm=0.5):
     """Parse a posted .nc / .gcode file into move segments (including G81/G82/G83/G73 drilling).
 
     Returns list of dicts:
-        {is_rapid, x0, y0, z0, a0, b0, c0, x1, y1, z1, a1, b1, c1, tool_rad, is_ball, op_label, line_no}
+      {is_rapid, x0, y0, z0, a0, b0, c0, x1, y1, z1, a1, b1, c1, tool_rad, is_ball, op_label, line_no}
     """
-    moves = []
-    cur = {"X": 0.0, "Y": 0.0, "Z": 50.0, "A": 0.0, "B": 0.0, "C": 0.0}
-    modal_g = 0
-    abs_mode = True
-    return_mode = 98
-    canned_init_z = 50.0
-    canned_r = 5.0
-    canned_z = 0.0
-    canned_q = 0.0
+    decoder = _GCodeMotionDecoder(step_mm=step_mm)
     op_label = os.path.basename(filepath)
 
     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
@@ -191,11 +317,9 @@ def parse_nc_file(filepath, default_tool_rad=2.5, default_is_ball=False, step_mm
             if not line:
                 continue
 
-            # Capture operation comment labels if present
             if line.startswith("(") and "Begin operation:" in line:
                 op_label = line.strip("() ").replace("Begin operation:", "").strip()
 
-            # Strip inline (...) and ;... comments
             clean = re.sub(r"\([^)]*\)", "", line)
             clean = clean.split(";", 1)[0].strip()
             if not clean:
@@ -221,137 +345,28 @@ def parse_nc_file(filepath, default_tool_rad=2.5, default_is_ball=False, step_mm
                 elif lt in ("R", "Q"):
                     extra[lt] = val
 
-            prev_modal = modal_g
-            for g in g_codes:
-                if g in (0, 1, 2, 3):
-                    modal_g = g
-                elif g in (73, 81, 82, 83):
-                    if prev_modal not in (73, 81, 82, 83):
-                        canned_init_z = cur["Z"]
-                    modal_g = g
-                elif g == 80:
-                    modal_g = 0
-                elif g == 90:
-                    abs_mode = True
-                elif g == 91:
-                    abs_mode = False
-                elif g in (98, 99):
-                    return_mode = g
+            decoder.process_block(
+                g_codes, coords, ijk, extra, default_tool_rad, default_is_ball, op_label, line_no
+            )
 
-            if modal_g in (73, 81, 82, 83):
-                if "R" in extra:
-                    canned_r = extra["R"] if abs_mode else (cur["Z"] + extra["R"])
-                if "Q" in extra:
-                    canned_q = abs(extra["Q"])
-                if "Z" in coords:
-                    canned_z = coords["Z"] if abs_mode else (cur["Z"] + coords["Z"])
-                if any(k in coords for k in ("X", "Y", "Z")) or any(g in (73, 81, 82, 83) for g in g_codes):
-                    tx = (coords["X"] if abs_mode else (cur["X"] + coords["X"])) if "X" in coords else cur["X"]
-                    ty = (coords["Y"] if abs_mode else (cur["Y"] + coords["Y"])) if "Y" in coords else cur["Y"]
-                    _emit_canned_drill_moves(
-                        moves,
-                        cur,
-                        tx,
-                        ty,
-                        canned_z,
-                        canned_r,
-                        modal_g,
-                        canned_q,
-                        return_mode,
-                        canned_init_z,
-                        default_tool_rad,
-                        default_is_ball,
-                        op_label,
-                        line_no,
-                    )
-                continue
-
-            if not coords and not ijk:
-                continue
-
-            nxt = dict(cur)
-            for axis, val in coords.items():
-                nxt[axis] = val if abs_mode else (cur[axis] + val)
-
-            if modal_g in (2, 3) and ("I" in ijk or "J" in ijk):
-                arc_pts = _linearize_arc_xy(
-                    cur["X"],
-                    cur["Y"],
-                    cur["Z"],
-                    nxt["X"],
-                    nxt["Y"],
-                    nxt["Z"],
-                    ijk.get("I", 0.0),
-                    ijk.get("J", 0.0),
-                    cw=(modal_g == 2),
-                    step_mm=step_mm,
-                )
-                px0, py0, pz0 = cur["X"], cur["Y"], cur["Z"]
-                for px1, py1, pz1 in arc_pts:
-                    moves.append(
-                        {
-                            "is_rapid": False,
-                            "x0": px0,
-                            "y0": py0,
-                            "z0": pz0,
-                            "a0": cur["A"],
-                            "b0": cur["B"],
-                            "c0": cur["C"],
-                            "x1": px1,
-                            "y1": py1,
-                            "z1": pz1,
-                            "a1": nxt["A"],
-                            "b1": nxt["B"],
-                            "c1": nxt["C"],
-                            "tool_rad": default_tool_rad,
-                            "is_ball": bool(default_is_ball),
-                            "op_label": op_label,
-                            "line_no": line_no,
-                        }
-                    )
-                    px0, py0, pz0 = px1, py1, pz1
-            else:
-                moves.append(
-                    {
-                        "is_rapid": (modal_g == 0),
-                        "x0": cur["X"],
-                        "y0": cur["Y"],
-                        "z0": cur["Z"],
-                        "a0": cur["A"],
-                        "b0": cur["B"],
-                        "c0": cur["C"],
-                        "x1": nxt["X"],
-                        "y1": nxt["Y"],
-                        "z1": nxt["Z"],
-                        "a1": nxt["A"],
-                        "b1": nxt["B"],
-                        "c1": nxt["C"],
-                        "tool_rad": default_tool_rad,
-                        "is_ball": bool(default_is_ball),
-                        "op_label": op_label,
-                        "line_no": line_no,
-                    }
-                )
-            cur = nxt
-
-    return moves
+    return decoder.moves
 
 
 def extract_job_moves(job, step_mm=0.5, force_ball=False):
     """Extract move segments from all active operations in a FreeCAD CAM Job."""
-    moves = []
     if not job or not hasattr(job, "Operations"):
-        return moves
+        return []
 
-    cur = {"X": 0.0, "Y": 0.0, "Z": 50.0, "A": 0.0, "B": 0.0, "C": 0.0}
     default_rad = 2.5
     if hasattr(job, "Tools") and job.Tools.Group:
-        tc0 = job.Tools.Group[0]
-        if hasattr(tc0, "Tool") and tc0.Tool and hasattr(tc0.Tool, "Diameter"):
-            try:
-                default_rad = float(tc0.Tool.Diameter.Value) / 2.0
-            except AttributeError:
-                default_rad = float(tc0.Tool.Diameter) / 2.0
+        default_rad, _, _ = cam_common.inspect_tool_controller(job.Tools.Group[0], default_rad=2.5)
+
+    decoder = _GCodeMotionDecoder(step_mm=step_mm)
+    _CMD_G_MAP = {
+        "G0": 0, "G00": 0, "G1": 1, "G01": 1, "G2": 2, "G02": 2, "G3": 3, "G03": 3,
+        "G73": 73, "G80": 80, "G81": 81, "G82": 82, "G83": 83,
+        "G90": 90, "G91": 91, "G98": 98, "G99": 99,
+    }
 
     for op in job.Operations.Group:
         if not getattr(op, "Active", True):
@@ -360,145 +375,23 @@ def extract_job_moves(job, step_mm=0.5, force_ball=False):
         if not path_obj or not hasattr(path_obj, "Commands"):
             continue
 
-        tool_rad = default_rad
         tc = getattr(op, "ToolController", None)
-        if tc and hasattr(tc, "Tool") and tc.Tool and hasattr(tc.Tool, "Diameter"):
-            try:
-                tool_rad = float(tc.Tool.Diameter.Value) / 2.0
-            except AttributeError:
-                tool_rad = float(tc.Tool.Diameter) / 2.0
-
+        tool_rad, _, _ = cam_common.inspect_tool_controller(tc, default_rad=default_rad)
         op_label = getattr(op, "Label", op.Name)
         is_ball = bool(force_ball) or _detect_is_ball_tool(tc, op_name=op_label)
-        modal_g = 0
-        return_mode = 98
-        canned_init_z = cur["Z"]
-        canned_r = cur["Z"]
-        canned_z = cur["Z"]
-        canned_q = 0.0
+        decoder.reset_op_modal()
+
         for cmd_idx, cmd in enumerate(path_obj.Commands, start=1):
-            cname = cmd.Name.upper()
+            g_num = _CMD_G_MAP.get(cmd.Name.upper())
+            if g_num is None:
+                continue
             params = cmd.Parameters
-            if cname in ("G98",):
-                return_mode = 98
-                continue
-            if cname in ("G99",):
-                return_mode = 99
-                continue
-            if cname in ("G80",):
-                modal_g = 0
-                continue
-            if cname in ("G73", "G81", "G82", "G83"):
-                cyc = int(cname[1:])
-                if modal_g not in (73, 81, 82, 83):
-                    canned_init_z = cur["Z"]
-                modal_g = cyc
-                if "R" in params:
-                    canned_r = float(params["R"])
-                if "Z" in params:
-                    canned_z = float(params["Z"])
-                if "Q" in params:
-                    canned_q = abs(float(params["Q"]))
-                tx = float(params["X"]) if "X" in params else cur["X"]
-                ty = float(params["Y"]) if "Y" in params else cur["Y"]
-                _emit_canned_drill_moves(
-                    moves,
-                    cur,
-                    tx,
-                    ty,
-                    canned_z,
-                    canned_r,
-                    modal_g,
-                    canned_q,
-                    return_mode,
-                    canned_init_z,
-                    tool_rad,
-                    is_ball,
-                    op_label,
-                    cmd_idx,
-                )
-                continue
-            if cname in ("G0", "G00"):
-                modal_g = 0
-            elif cname in ("G1", "G01"):
-                modal_g = 1
-            elif cname in ("G2", "G02"):
-                modal_g = 2
-            elif cname in ("G3", "G03"):
-                modal_g = 3
-            else:
-                continue
+            coords = {ax: float(params[ax]) for ax in ("X", "Y", "Z", "A", "B", "C") if ax in params}
+            ijk = {ax: float(params[ax]) for ax in ("I", "J", "K") if ax in params}
+            extra = {ax: float(params[ax]) for ax in ("R", "Q") if ax in params}
+            decoder.process_block([g_num], coords, ijk, extra, tool_rad, is_ball, op_label, cmd_idx)
 
-            if not any(k in params for k in ("X", "Y", "Z", "A", "B", "C", "I", "J")):
-                continue
-
-            nxt = dict(cur)
-            for axis in ("X", "Y", "Z", "A", "B", "C"):
-                if axis in params:
-                    nxt[axis] = float(params[axis])
-
-            if modal_g in (2, 3) and ("I" in params or "J" in params):
-                arc_pts = _linearize_arc_xy(
-                    cur["X"],
-                    cur["Y"],
-                    cur["Z"],
-                    nxt["X"],
-                    nxt["Y"],
-                    nxt["Z"],
-                    float(params.get("I", 0.0)),
-                    float(params.get("J", 0.0)),
-                    cw=(modal_g == 2),
-                    step_mm=step_mm,
-                )
-                px0, py0, pz0 = cur["X"], cur["Y"], cur["Z"]
-                for px1, py1, pz1 in arc_pts:
-                    moves.append(
-                        {
-                            "is_rapid": False,
-                            "x0": px0,
-                            "y0": py0,
-                            "z0": pz0,
-                            "a0": cur["A"],
-                            "b0": cur["B"],
-                            "c0": cur["C"],
-                            "x1": px1,
-                            "y1": py1,
-                            "z1": pz1,
-                            "a1": nxt["A"],
-                            "b1": nxt["B"],
-                            "c1": nxt["C"],
-                            "tool_rad": tool_rad,
-                            "is_ball": is_ball,
-                            "op_label": op_label,
-                            "line_no": cmd_idx,
-                        }
-                    )
-                    px0, py0, pz0 = px1, py1, pz1
-            else:
-                moves.append(
-                    {
-                        "is_rapid": (modal_g == 0),
-                        "x0": cur["X"],
-                        "y0": cur["Y"],
-                        "z0": cur["Z"],
-                        "a0": cur["A"],
-                        "b0": cur["B"],
-                        "c0": cur["C"],
-                        "x1": nxt["X"],
-                        "y1": nxt["Y"],
-                        "z1": nxt["Z"],
-                        "a1": nxt["A"],
-                        "b1": nxt["B"],
-                        "c1": nxt["C"],
-                        "tool_rad": tool_rad,
-                        "is_ball": is_ball,
-                        "op_label": op_label,
-                        "line_no": cmd_idx,
-                    }
-                )
-            cur = nxt
-
-    return moves
+    return decoder.moves
 
 
 def build_sim_frames(moves, pivot_len=0.0, step_mm=0.5, step_deg=2.5):
@@ -579,7 +472,6 @@ def build_op_frame_ranges(frames):
 # 3. CHUNKED SDF + SURFACE NETS STOCK ENGINE
 # =============================================================================
 
-# 12 edges of a unit cube with corner indices 0..7 where idx = dx*4 + dy*2 + dz
 _CUBE_CORNERS = np.array(
     [
         [0, 0, 0],
@@ -602,12 +494,7 @@ _CUBE_EDGES = (
 
 
 class SDFSurfaceNetStock:
-    """Chunked Signed Distance Field (SDF) stock with vectorized Surface Nets meshing.
-
-    Stores exact signed distance (sdf < 0 inside stock, sdf > 0 air, sdf == 0 surface)
-    for smooth sub-voxel angled walls and impeller blades, exact millimeter G0 rapid
-    collision checks, and fast dirty-chunk incremental re-meshing during live playback.
-    """
+    """Chunked Signed Distance Field (SDF) stock with vectorized Surface Nets meshing."""
 
     CHUNK_SIZE = 16
     MAX_NODES = 16_000_000
@@ -807,7 +694,6 @@ class SDFSurfaceNetStock:
             return False
 
         sub[changed] = neg_c[changed]
-        # Tight bounding box of actually modified nodes to minimize dirty chunks
         cx_idx = np.flatnonzero(np.any(changed, axis=(1, 2)))
         cy_idx = np.flatnonzero(np.any(changed, axis=(0, 2)))
         cz_idx = np.flatnonzero(np.any(changed, axis=(0, 1)))
@@ -914,7 +800,6 @@ class SDFSurfaceNetStock:
 
         tris_list = []
 
-        # X-edges
         if ex_l > ox_l and ey_l > jy0 and ez_l > kz0:
             s0 = is_neg[ox_l:ex_l, jy0:ey_l, kz0:ez_l]
             s1 = is_neg[ox_l + 1 : ex_l + 1, jy0:ey_l, kz0:ez_l]
@@ -939,7 +824,6 @@ class SDFSurfaceNetStock:
                 tris_list.append(np.stack((c0, c3, c2), axis=1))
                 tris_list.append(np.stack((c0, c2, c1), axis=1))
 
-        # Y-edges
         if ex_l > ix0_l and ey_l > oy_l and ez_l > kz0:
             s0 = is_neg[ix0_l:ex_l, oy_l:ey_l, kz0:ez_l]
             s1 = is_neg[ix0_l:ex_l, oy_l + 1 : ey_l + 1, kz0:ez_l]
@@ -964,7 +848,6 @@ class SDFSurfaceNetStock:
                 tris_list.append(np.stack((c0, c3, c2), axis=1))
                 tris_list.append(np.stack((c0, c2, c1), axis=1))
 
-        # Z-edges
         if ex_l > ix0_l and ey_l > jy0 and ez_l > oz_l:
             s0 = is_neg[ix0_l:ex_l, jy0:ey_l, oz_l:ez_l]
             s1 = is_neg[ix0_l:ex_l, jy0:ey_l, oz_l + 1 : ez_l + 1]
@@ -1005,17 +888,11 @@ class SDFSurfaceNetStock:
                     self._chunk_tris.pop(key, None)
                 updates[key] = t
             self._dirty_chunks.clear()
-        self.dirty = False
+            self.dirty = False
         return updates
 
     def sample_sdf(self, pts_xyz):
-        """Vectorized trilinear interpolation of the SDF at (N, 3) world points.
-
-        Returns float32 array of signed distances (mm):
-          > 0 : air (gouge depth if evaluated on CAD model surface)
-          < 0 : inside remaining stock (stock-left thickness = -d)
-          = 0 : exact machined surface
-        """
+        """Vectorized trilinear interpolation of the SDF at (N, 3) world points."""
         pts = np.asarray(pts_xyz, dtype=np.float32)
         if pts.size == 0:
             return np.empty((0,), dtype=np.float32)
@@ -1114,7 +991,7 @@ class _ChunkedCoinStockRenderer:
         self.visible = True
         self.color = tuple(float(c) for c in color)
         self.transparency = float(max(0.0, min(0.95, transparency)))
-        self._chunk_nodes = {}  # key -> (SoSeparator, SoCoordinate3, SoFaceSet)
+        self._chunk_nodes = {}
 
     def attach(self):
         if coin is None:
@@ -1312,19 +1189,7 @@ def _collect_job_model_triangles(job, doc, max_edge_mm=1.0, deflection=0.05):
 
 
 def evaluate_sdf_gouge_and_stock(sdf_stock, tri_pts, tol_mm=0.10):
-    """Evaluate SDF signed distances across CAD triangles and compute gouge/stock stats & RGB heatmap.
-
-    Returns dict:
-      {
-        "max_gouge_mm": float,
-        "max_stock_mm": float,
-        "pct_gouged": float,
-        "pct_onspec": float,
-        "pct_stock": float,
-        "vertex_colors": (T, 3, 3) float32 RGB in [0, 1],
-        "biased_tris": (T, 3, 3) float32 slightly offset outward along face normals to prevent z-fighting,
-      }
-    """
+    """Evaluate SDF signed distances across CAD triangles and compute gouge/stock stats & RGB heatmap."""
     tris = np.asarray(tri_pts, dtype=np.float32)
     n_tris = int(tris.shape[0])
     if n_tris == 0:
@@ -1334,7 +1199,6 @@ def evaluate_sdf_gouge_and_stock(sdf_stock, tri_pts, tol_mm=0.10):
     flat_pts = tris.reshape(-1, 3)
     d_verts = sdf_stock.sample_sdf(flat_pts).reshape(n_tris, 3)
 
-    # Triangle centroids & areas for accurate surface-area-weighted stats
     v0 = tris[:, 0, :]
     v1 = tris[:, 1, :]
     v2 = tris[:, 2, :]
@@ -1357,13 +1221,8 @@ def evaluate_sdf_gouge_and_stock(sdf_stock, tri_pts, tol_mm=0.10):
     else:
         pct_gouged = pct_onspec = pct_stock = 0.0
 
-    # Per-vertex RGB heatmap:
-    #   Red/Orange : Gouge (d > +tol)
-    #   Green      : On-Spec (|d| <= tol)
-    #   Cyan/Blue  : Remaining Stock (d < -tol)
     d_flat = d_verts.ravel()
     colors = np.empty((d_flat.shape[0], 3), dtype=np.float32)
-    # Default: Emerald Green (on-spec)
     colors[:, 0] = 0.15
     colors[:, 1] = 0.80
     colors[:, 2] = 0.35
@@ -1382,7 +1241,6 @@ def evaluate_sdf_gouge_and_stock(sdf_stock, tri_pts, tol_mm=0.10):
         colors[m_stock, 1] = 0.72 * (1.0 - t_s) + 0.26 * t_s
         colors[m_stock, 2] = 0.95 * (1.0 - t_s) + 0.82 * t_s
 
-    # Tiny outward normal offset (0.015 mm) so heatmap sits cleanly over CAD faces without z-fighting
     safe_len = np.where(cross_len > 1e-8, cross_len, 1.0)
     normals = (cross / safe_len[:, None]).astype(np.float32)
     biased_tris = tris + normals[:, None, :] * np.float32(0.015)
@@ -1492,10 +1350,9 @@ def _detect_job_pivot_length(job):
 
 def _get_stock_bounds(job, frames=None):
     """Get (xmin, xmax, ymin, ymax, zmin, zmax) from Job.Stock, or infer from frames."""
-    if job and hasattr(job, "Stock") and job.Stock and hasattr(job.Stock, "Shape"):
-        bb = job.Stock.Shape.BoundBox
-        if bb.XLength > 0.1 and bb.YLength > 0.1 and bb.ZLength > 0.1:
-            return (bb.XMin, bb.XMax, bb.YMin, bb.YMax, bb.ZMin, bb.ZMax)
+    bbox = cam_common.get_stock_bbox_tuple(job)
+    if bbox is not None:
+        return bbox
     if frames:
         cut_pts = [(f[7], f[8], f[9]) for f in frames if not f[0]]
         if not cut_pts:
@@ -1530,7 +1387,6 @@ def _make_cutter_shape(tool_rad=2.5, flute_len=25.0, shank_len=35.0, is_ball=Fal
         App.Vector(0, 0, 1),
     )
     return Part.makeCompound([flute, collar])
-
 
 
 def _make_lookat_rotation(cam_pos, target, up_vec):
@@ -1582,12 +1438,13 @@ _STOCK_COLOR_PRESETS = [
     ("High-Contrast Orange", (0.88, 0.45, 0.20)),
 ]
 
+
 class FiveAxisSimDialog(QtWidgets.QDialog):
     """Non-modal real-time 5-axis voxel simulator panel."""
 
     def __init__(self, job=None):
         super().__init__(Gui.getMainWindow())
-        self.setWindowTitle("My 5-Axis CAM v2.6.1 — Real-Time SDF Simulator")
+        self.setWindowTitle("My 5-Axis CAM v2.6.2 — Real-Time SDF Simulator")
         self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)
         self.setMinimumWidth(420)
 
@@ -1607,7 +1464,7 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         self.voxel = None
         self.mesh_obj = None
         self.stock_color = (0.60, 0.75, 0.90)
-        self.stock_transparency = 12  # 0..90%
+        self.stock_transparency = 12
         self.coin_renderer = _ChunkedCoinStockRenderer(
             color=self.stock_color, transparency=self.stock_transparency / 100.0
         )
@@ -1617,7 +1474,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         self.cutter_obj = None
         self.cur_cutter_sig = None
 
-        # Camera state for Spindle-Locked Trunnion Camera cheat
         self.orig_cam_pos = None
         self.orig_cam_ori = None
         self.orig_cam_focal = None
@@ -1642,7 +1498,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
     def _build_ui(self):
         layout = QtWidgets.QVBoxLayout(self)
 
-        # --- Source Row ---
         src_row = QtWidgets.QHBoxLayout()
         self.src_label = QtWidgets.QLabel("<b>Source:</b> Active CAM Job")
         src_row.addWidget(self.src_label, 1)
@@ -1652,7 +1507,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         src_row.addWidget(self.btn_nc)
         layout.addLayout(src_row)
 
-        # --- Settings Form ---
         self.settings_form = QtWidgets.QFormLayout()
         form = self.settings_form
 
@@ -1722,7 +1576,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         self.ball_override_cb.setChecked(False)
         layout.addWidget(self.ball_override_cb)
 
-        # --- Camera & Safety Toggles ---
         cam_row = QtWidgets.QHBoxLayout()
         cam_row.addWidget(QtWidgets.QLabel("Camera:"))
         self.cam_mode_cb = QtWidgets.QComboBox()
@@ -1748,7 +1601,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         self.keep_mesh_cb.setChecked(False)
         layout.addWidget(self.keep_mesh_cb)
 
-        # --- Per-Operation Navigation & Isolation ---
         op_row = QtWidgets.QHBoxLayout()
         op_row.addWidget(QtWidgets.QLabel("Operation:"))
         self.op_combo = QtWidgets.QComboBox()
@@ -1766,7 +1618,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         op_row.addWidget(self.isolate_op_cb)
         layout.addLayout(op_row)
 
-        # --- Playback Controls ---
         pb_row = QtWidgets.QHBoxLayout()
         self.btn_play = QtWidgets.QPushButton("Play")
         self.btn_step = QtWidgets.QPushButton("Step")
@@ -1778,7 +1629,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         pb_row.addWidget(self.btn_fast_end)
         layout.addLayout(pb_row)
 
-        # --- Speed Slider ---
         spd_row = QtWidgets.QHBoxLayout()
         spd_row.addWidget(QtWidgets.QLabel("Speed:"))
         self.speed_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
@@ -1789,12 +1639,10 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         spd_row.addWidget(self.speed_lbl)
         layout.addLayout(spd_row)
 
-        # --- Timeline Scrubber ---
         self.timeline = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.timeline.setRange(0, 0)
         layout.addWidget(self.timeline)
 
-        # --- Live DRO & Crash Readout ---
         self.dro_label = QtWidgets.QLabel("Ready.")
         self.dro_label.setStyleSheet(
             "QLabel { font-family: monospace; background: #0f172a; color: #e2e8f0; "
@@ -1806,7 +1654,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         self.status_label.setStyleSheet("QLabel { font-weight: bold; color: #16a34a; }")
         layout.addWidget(self.status_label)
 
-        # --- CAD Gouge & Stock-Left Inspection (SDF) ---
         insp_row = QtWidgets.QHBoxLayout()
         insp_row.addWidget(QtWidgets.QLabel("Inspect Tol:"))
         self.inspect_tol_spin = QtWidgets.QDoubleSpinBox()
@@ -1838,11 +1685,9 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         )
         layout.addWidget(self.inspect_label)
 
-        # --- Close Button ---
         close_btn = QtWidgets.QPushButton("Close Simulator")
         layout.addWidget(close_btn)
 
-        # Signals
         self.btn_job.clicked.connect(self._load_from_job)
         self.btn_nc.clicked.connect(self._load_from_nc)
         self.btn_play.clicked.connect(self._toggle_play)
@@ -2011,7 +1856,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
                 cam.position.setValue(new_pos.x, new_pos.y, new_pos.z)
                 return
 
-            # Deterministic machine-frame viewing direction (azimuth from -Y, elevation above XY)
             presets = {
                 "iso_fr": (38.0, 28.0),
                 "iso_fl": (-38.0, 28.0),
@@ -2022,7 +1866,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
             az = math.radians(az_deg)
             el = math.radians(el_deg)
 
-            # Machine-space unit vector from target -> camera (spindle is +Z_machine)
             dir_mach = App.Vector(
                 math.sin(az) * math.cos(el),
                 -math.cos(az) * math.cos(el),
@@ -2046,7 +1889,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
             else:
                 target = App.Vector(self.stock_center)
 
-            # Preserve user's scroll-wheel zoom distance (only enforce safe minimum)
             default_dist = max(120.0, self.stock_diag * 2.2)
             try:
                 cur_focal = float(cam.focalDistance.getValue())
@@ -2092,13 +1934,12 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         self.use_coin_live = bool(App.GuiUp and coin is not None and self.coin_renderer.attach())
 
         if self.use_coin_live:
-            # Remove any legacy Mesh::Feature so we don't render two overlapping stock meshes
             if self.mesh_obj is not None and self.doc.getObject(self.mesh_obj.Name) is not None:
                 try:
                     self.doc.removeObject(self.mesh_obj.Name)
                 except Exception:
                     pass
-                self.mesh_obj = None
+            self.mesh_obj = None
         else:
             self.coin_renderer.detach()
             if self.mesh_obj is None or self.doc.getObject(self.mesh_obj.Name) is None:
@@ -2238,7 +2079,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         else:
             self.all_moves = []
 
-        # Populate operation selector preserving current choice if still present
         prev_op_sel = self.op_combo.currentData() if hasattr(self, "op_combo") else None
         unique_ops = []
         seen_ops = set()
@@ -2321,7 +2161,7 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
             self.coin_renderer.clear_chunks()
         if self.voxel is not None:
             self.voxel.reset()
-            self._refresh_mesh(force=True)
+        self._refresh_mesh(force=True)
         self.timeline.setValue(0)
         self.status_label.setText("G0 Crashes: 0")
         self.status_label.setStyleSheet("QLabel { font-weight: bold; color: #16a34a; }")
@@ -2366,36 +2206,36 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         if apply_voxel and self.voxel is not None:
             if idx + 1 > self.carved_count:
                 self.carved_count = idx + 1
-            hit = self.voxel.apply_cutter(
-                (px, py, pz),
-                (vx, vy, vz),
-                tool_rad,
-                self.flute_spin.value(),
-                is_rapid=is_rapid,
-                is_ball=is_ball,
-                g0_tip_margin=0.15,
-            )
-            if is_rapid and hit:
-                crashed = True
-                if self.last_crash_line != (op_label, line_no):
-                    is_new_crash = True
-                    self.crash_count += 1
-                    self.last_crash_line = (op_label, line_no)
-                    if abs(b) > 1e-4 and abs(a) < 1e-4 and abs(c) < 1e-4:
-                        rot_log = f"B{b:.1f}"
-                    elif abs(c) < 1e-4 and abs(b) < 1e-4 and abs(a) > 1e-4:
-                        rot_log = f"A{a:.1f}"
-                    else:
-                        rot_log = f"A{a:.1f} C{c:.1f}"
-                    App.Console.PrintError(
-                        f"[My5AxisCAM Sim] G0 RAPID CRASH #{self.crash_count} in '{op_label}' "
-                        f"(cmd #{line_no}): X{mx:.2f} Y{my:.2f} Z{mz:.2f} {rot_log}\n"
-                    )
-                pause_hint = " — Paused (click Play to continue)" if (is_new_crash and self.pause_crash_cb.isChecked()) else ""
-                self.status_label.setText(
-                    f"G0 CRASHES: {self.crash_count} ({op_label} #{line_no}){pause_hint}"
+                hit = self.voxel.apply_cutter(
+                    (px, py, pz),
+                    (vx, vy, vz),
+                    tool_rad,
+                    self.flute_spin.value(),
+                    is_rapid=is_rapid,
+                    is_ball=is_ball,
+                    g0_tip_margin=0.15,
                 )
-                self.status_label.setStyleSheet("QLabel { font-weight: bold; color: #dc2626; }")
+                if is_rapid and hit:
+                    crashed = True
+                    if self.last_crash_line != (op_label, line_no):
+                        is_new_crash = True
+                        self.crash_count += 1
+                        self.last_crash_line = (op_label, line_no)
+                        if abs(b) > 1e-4 and abs(a) < 1e-4 and abs(c) < 1e-4:
+                            rot_log = f"B{b:.1f}"
+                        elif abs(c) < 1e-4 and abs(b) < 1e-4 and abs(a) > 1e-4:
+                            rot_log = f"A{a:.1f}"
+                        else:
+                            rot_log = f"A{a:.1f} C{c:.1f}"
+                        App.Console.PrintError(
+                            f"[My5AxisCAM Sim] G0 RAPID CRASH #{self.crash_count} in '{op_label}' "
+                            f"(cmd #{line_no}): X{mx:.2f} Y{my:.2f} Z{mz:.2f} {rot_log}\n"
+                        )
+                    pause_hint = " — Paused (click Play to continue)" if (is_new_crash and self.pause_crash_cb.isChecked()) else ""
+                    self.status_label.setText(
+                        f"G0 CRASHES: {self.crash_count} ({op_label} #{line_no}){pause_hint}"
+                    )
+                    self.status_label.setStyleSheet("QLabel { font-weight: bold; color: #dc2626; }")
 
         self._set_cutter_color(is_rapid, crashed)
         mode_str = "G0 RAPID" if is_rapid else ("G1 BALL " if is_ball else "G1 FLAT ")
@@ -2404,10 +2244,10 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         elif abs(c) < 1e-4 and abs(b) < 1e-4 and abs(a) > 1e-4:
             rot_str = f"A:{a:6.2f}"
         else:
-            rot_str = f"A:{a:6.2f}  C:{c:7.2f}"
+            rot_str = f"A:{a:6.2f} C:{c:7.2f}"
         self.dro_label.setText(
             f"{mode_str} | Op: {op_label} (#{line_no}) | Frame {idx + 1}/{len(self.frames)}\n"
-            f"X:{mx:8.3f}  Y:{my:8.3f}  Z:{mz:8.3f}  {rot_str}"
+            f"X:{mx:8.3f} Y:{my:8.3f} Z:{mz:8.3f} {rot_str}"
         )
         return is_new_crash
 
@@ -2524,7 +2364,6 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
         if start_idx <= 0:
             self._reset_sim()
             return
-        # Fast-carve all prior operations so starting stock is exact, then pause at start_idx
         self._scrub_to(start_idx - 1)
         self.frame_idx = start_idx
         self._display_frame(start_idx, apply_voxel=False)
@@ -2595,7 +2434,7 @@ class FiveAxisSimDialog(QtWidgets.QDialog):
                     self.mesh_obj.ViewObject.Visibility = False
                 except Exception:
                     pass
-            self.btn_clear_inspect.setVisible(True)
+        self.btn_clear_inspect.setVisible(True)
 
         has_gouge = res["max_gouge_mm"] > tol
         border_col = "#dc2626" if has_gouge else "#16a34a"

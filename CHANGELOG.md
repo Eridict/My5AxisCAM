@@ -4,6 +4,15 @@ Technical release history for **My5AxisCAM** (4/5-Axis CAM Addon for FreeCAD 26.
 
 ---
 
+## v2.6.2
+- **Bug Fixes & Optimizations:** Broad performance optimizations, cross-module code deduplication, and geometry/orientation bug fixes across Swarf, 5X Surf, 3+2 Pos, and 5X Sim.
+- **Added Functionality:**
+  - **5X Surf (`op_surface.py`):** Added **Camera View / Focal Point** (`Focus Distance`: parallel, aim inward through openings, or fan outward around bosses) with focal-point crosshair in Porcupine preview, plus contiguous strip chaining and aligned closed-loop seams in `StitchedPlaneSlice`.
+  - **5X Swarf (`op_swarf.py`):** Added automatic feature-axis inference and open-air probing for horizontal/tilted side pockets, concave corner bowtie miter-trimming, safe flat-wall midpoint loop starts with obstacle/cavity-checked lead-in/out, tool-axis `AxialStepdown` layering, internal cavity auto-stock warnings, and `SwapUV`/`FlipRails` support on flat walls.
+- **Removed Features:**
+  - **5X Surf (`op_surface.py`):** Removed automatic shank-collision tilt avoidance (`AutoTiltAvoidance` / tilt nudging and look-ahead tilt ramping); shank checking is now read-only (Report View warnings + Red Porcupine needles) so tool axes are never silently twisted into tip/flute gouges.
+  - **5X Swarf (`op_swarf.py`):** Removed ramped lead-ins in `AxialStepdown` in favor of clean tool-axis-offset layers clipped to wall height.
+
 ## v2.6.1
 - **3+2 / 3+1 Direct Indexed `3D Surface (OCL)` (`op_positional.py`):** Added direct OpenCamLib Drop-Cutter surfacing (`INDEX_OCL3D_*`) with a non-modal 3-tab editor (`Cutting`, `Geometry`, `Machine & Safety`)—supporting **Flat**, **Ball**, and **Bullnose** cutters (`Auto` detection or manual override), **Z-stepdown roughing + finishing**, **Auto / X / Y / CrossXY** scan directions, **Face Footprint** vs **Bounding Box** boundaries with circular dilation/erosion offset, full `Job.Model` obstacle lifting & clone-frame alignment (`_resolve_ocl_targets_to_job_model()`), per-XY rotated stock top clipping for box/cylindrical/custom stock (`_compute_rotated_stock_top_grid()`), boss-clearing rapid heights (`zmax_stl + 3.0 mm`), unidirectional `ZigZag=False` stay-down gating, and **Polar Pattern**.
 - **3+2 / 3+1 Camera-View Alignment — OCL-Only (`op_positional.py`):** Made `_PositionalAssistantDialog` non-modal and added **Alignment Source: Camera View (3D Surface OCL Only)** restricted strictly to `3D Surface (OCL)` (excluding native 2.5D / 3D Pocket ops and edge-only selections, with upfront OCL availability warning and OK-button gating), selection-based alignment defaulting (`_detect_selection_alignment_default()` defaults to `Camera View` for pure freeform face selections and `Auto` for planar/bore/edge selections), live **Capture Current View**, angle **Snap** (`Off / 1 / 2.5 / 5 / 15 deg`), fine **`dA / dB / dC`** offsets, **180 deg flip**, and a live cyan Coin3D spindle-axis arrow + workplane ring preview (`_CameraAxisPreviewOverlay`).
