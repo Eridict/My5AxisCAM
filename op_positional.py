@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.2 3+2 Indexed Auto-Positional & OCL 3D Surface Operation (Multi-Plane Auto-Grouping, Camera-View OCL Alignment, Direct OCL Flat/Ball/Bullnose, Live Visual Preview, Stock-Swing Safe Retract)."""
+"""My5AxisCAM v2.6.2_Universal 3+2 Indexed Auto-Positional & OCL 3D Surface Operation (Multi-Plane Auto-Grouping, Camera-View OCL Alignment, Direct OCL Flat/Ball/Bullnose, Live Visual Preview, Stock-Swing Safe Retract)."""
 
 import math
 import numpy as np
@@ -39,10 +39,12 @@ class IndexOpProxy:
         polar_pattern=False,
         polar_count=6,
         polar_span=360.0,
+        use_rtcp=False,
     ):
         obj.Proxy = self
         self.init_props(obj)
         obj.MachineMode = str(machine_mode)
+        obj.UseRTCP = bool(use_rtcp)
         obj.AngleA = float(angle_a)
         obj.AngleB = float(angle_b)
         obj.AngleC = float(angle_c)
@@ -78,15 +80,32 @@ class IndexOpProxy:
                 obj.addProperty(ptype, pname, pgroup, pdoc)
                 setattr(obj, pname, pval)
 
+        if not hasattr(obj, "UseRTCP"):
+            obj.addProperty(
+                "App::PropertyBool",
+                "UseRTCP",
+                "Index",
+                "Emit part-space X/Y/Z with G43.4/G49 for RTCP/TCP controllers (transforms aligned 3-axis path to part coordinates)",
+            )
+            obj.UseRTCP = False
+
         if not hasattr(obj, "MachineMode"):
             obj.addProperty(
                 "App::PropertyEnumeration",
                 "MachineMode",
                 "Index",
-                "Machine rotary mode: 5Axis_AC, 4Axis_A_X, or 4Axis_B_Y",
+                "Machine kinematic profile (5-Axis Trunnion/Head-Table/Head-Head or 4-Axis X/Y)",
             )
-            obj.MachineMode = ["5Axis_AC", "4Axis_A_X", "4Axis_B_Y"]
+            obj.MachineMode = list(kinematics.MACHINE_MODE_KEYS)
             obj.MachineMode = "5Axis_AC"
+        else:
+            try:
+                cur_mm = str(obj.MachineMode)
+                if list(obj.getEnumerationsOfProperty("MachineMode")) != list(kinematics.MACHINE_MODE_KEYS):
+                    obj.MachineMode = list(kinematics.MACHINE_MODE_KEYS)
+                    obj.MachineMode = cur_mm if cur_mm in kinematics.MACHINE_MODE_KEYS else "5Axis_AC"
+            except Exception:
+                pass
 
     def onDocumentRestored(self, obj):
         self.init_props(obj)
@@ -117,7 +136,13 @@ class IndexOpProxy:
 
         cz = round(float(obj.ClearanceHeight), 4)
         mode = str(getattr(obj, "MachineMode", "5Axis_AC"))
-        use_polar = bool(getattr(obj, "PolarPattern", False)) and int(getattr(obj, "PolarCount", 1)) >= 2
+        use_rtcp = bool(getattr(obj, "UseRTCP", False))
+        piv = float(getattr(obj, "PivotLength", 0.0))
+        ang_a = float(obj.AngleA)
+        ang_b = float(getattr(obj, "AngleB", 0.0))
+        ang_c = float(obj.AngleC)
+        p_ax, _ = kinematics.polar_pattern_axis_info(mode)
+        use_polar = (p_ax is not None) and bool(getattr(obj, "PolarPattern", False)) and int(getattr(obj, "PolarCount", 1)) >= 2
         offsets = (
             kinematics.compute_polar_pattern_offsets(
                 int(getattr(obj, "PolarCount", 6)),
@@ -128,34 +153,36 @@ class IndexOpProxy:
         )
 
         cmds = [Path.Command("G94")]
+        if use_rtcp:
+            cmds.append(Path.Command("G0", {"Z": cz}))
+            cmds.append(Path.Command("G43.4"))
         base_cmds = list(base_op.Path.Commands)
         for off_deg in offsets:
-            rot_params = {}
-            if mode == "4Axis_A_X":
-                rot_params["A"] = round(float(obj.AngleA) + off_deg, 3)
-            elif mode == "4Axis_B_Y":
-                rot_params["B"] = round(float(getattr(obj, "AngleB", 0.0)) + off_deg, 3)
-            else:
-                rot_params["A"] = round(float(obj.AngleA), 3)
-                rot_params["C"] = round(float(obj.AngleC) + off_deg, 3)
+            cur_a = ang_a + (off_deg if p_ax == "A" else 0.0)
+            cur_b = ang_b + (off_deg if p_ax == "B" else 0.0)
+            cur_c = ang_c + (off_deg if p_ax == "C" else 0.0)
+            rot_params = kinematics.format_rotary_words(
+                cur_a, cur_b, cur_c, machine_mode=mode, decimals=3
+            )
             cmds.append(Path.Command("G0", {"Z": cz}))
             cmds.append(Path.Command("G0", rot_params))
-            cmds.extend(base_cmds)
+            mapped = kinematics.transform_aligned_path_commands(
+                base_cmds, cur_a, cur_b, cur_c,
+                pivot_len=piv, machine_mode=mode, use_rtcp=use_rtcp, path_mod=Path,
+            )
+            cmds.extend(mapped)
         cmds.append(Path.Command("G0", {"Z": cz}))
         if bool(getattr(obj, "ReturnRotaryToZero", True)):
-            if mode == "4Axis_A_X":
-                zero_params = {"A": 0.0}
-            elif mode == "4Axis_B_Y":
-                zero_params = {"B": 0.0}
-            else:
-                zero_params = {"A": 0.0, "C": 0.0}
-            cmds.append(Path.Command("G0", zero_params))
+            cmds.append(Path.Command("G0", kinematics.get_zero_rotary_words(mode)))
+        if use_rtcp:
+            cmds.append(Path.Command("G49"))
         obj.Path = Path.Path(cmds)
 
 
 _INDEX_SNAPSHOT_PROPS = (
     "ToolController",
     "MachineMode",
+    "UseRTCP",
     "AngleA",
     "AngleB",
     "AngleC",
@@ -253,6 +280,11 @@ class IndexOpEditDialog(QtWidgets.QDialog):
         self.clear_spin.setToolTip("Safe Z retract height before and after rotary indexing.")
         self.form.addRow("Clearance Height:", self.clear_spin)
 
+        self.rtcp_cb = QtWidgets.QCheckBox("Use RTCP / TCP Mode (G43.4 — Part-Space XYZ)")
+        self.rtcp_cb.setChecked(bool(getattr(obj, "UseRTCP", False)))
+        self.rtcp_cb.setToolTip("Emit part-space X/Y/Z with G43.4/G49 for controllers with RTCP/TCPC.")
+        self.form.addRow("", self.rtcp_cb)
+
         self.ret_zero_cb = QtWidgets.QCheckBox("Return Rotary Axes to 0 deg After Operation")
         self.ret_zero_cb.setChecked(bool(getattr(obj, "ReturnRotaryToZero", True)))
         self.form.addRow("", self.ret_zero_cb)
@@ -322,9 +354,10 @@ class IndexOpEditDialog(QtWidgets.QDialog):
         self.c_spin.setEnabled(unlocked)
         self.pivot_spin.setEnabled(False)
         ui_helpers.set_form_row_visible(self.form, self.override_warn_lbl, unlocked)
-        ui_helpers.set_form_row_visible(self.form, self.a_spin, mode != "4Axis_B_Y")
-        ui_helpers.set_form_row_visible(self.form, self.b_spin, mode == "4Axis_B_Y")
-        ui_helpers.set_form_row_visible(self.form, self.c_spin, mode == "5Axis_AC")
+        active_ax = kinematics.get_active_axes(mode)
+        ui_helpers.set_form_row_visible(self.form, self.a_spin, "A" in active_ax)
+        ui_helpers.set_form_row_visible(self.form, self.b_spin, "B" in active_ax)
+        ui_helpers.set_form_row_visible(self.form, self.c_spin, "C" in active_ax)
         p_on = self.polar_cb.isChecked()
         ui_helpers.set_form_row_visible(self.form, self.polar_count_spin, p_on)
         ui_helpers.set_form_row_visible(self.form, self.polar_span_spin, p_on)
@@ -380,6 +413,7 @@ class IndexOpEditDialog(QtWidgets.QDialog):
             self.obj.AngleB = self.b_spin.value()
             self.obj.AngleC = self.c_spin.value()
         self.obj.ClearanceHeight = self.clear_spin.value()
+        self.obj.UseRTCP = self.rtcp_cb.isChecked()
         self.obj.ReturnRotaryToZero = self.ret_zero_cb.isChecked()
         self.obj.PolarPattern = self.polar_cb.isChecked()
         self.obj.PolarCount = self.polar_count_spin.value()
@@ -510,14 +544,7 @@ def _build_pivot_transform_matrix(rot, pivot_len=0.0):
 
 def _rotation_from_index_angles(angle_a, angle_b, angle_c, machine_mode="5Axis_AC"):
     """Reconstruct the forward alignment App.Rotation from stored INDEX_ rotary angles."""
-    mode = str(machine_mode or "5Axis_AC")
-    if mode == "4Axis_A_X":
-        return App.Rotation(App.Vector(1, 0, 0), float(angle_a))
-    if mode == "4Axis_B_Y":
-        return App.Rotation(App.Vector(0, 1, 0), float(angle_b))
-    return App.Rotation(App.Vector(1, 0, 0), float(angle_a)).multiply(
-        App.Rotation(App.Vector(0, 0, 1), float(angle_c))
-    )
+    return kinematics.get_alignment_rotation(angle_a, angle_b, angle_c, machine_mode=machine_mode)
 
 
 def _build_preview_sbmatrix(rot, pivot_len=0.0):
@@ -822,54 +849,35 @@ def _compute_alignment_rotation(world_normal, machine_mode="5Axis_AC", a_min=-14
 
     Returns (angle_a, angle_b, angle_c, rot, off_plane_deg, clamped).
     """
-    if machine_mode == "4Axis_A_X":
-        a_raw, off_deg = kinematics.solve_4axis_angle(
-            world_normal.x, world_normal.y, world_normal.z, rotary_axis="X", prev_angle=0.0
-        )
-        a_deg = ((a_raw + 180.0) % 360.0) - 180.0
-        if abs(a_deg + 180.0) < 1e-6:
-            a_deg = 180.0
-        rot = App.Rotation(App.Vector(1, 0, 0), a_deg)
-        return a_deg, 0.0, 0.0, rot, off_deg, False
-
-    if machine_mode == "4Axis_B_Y":
-        b_raw, off_deg = kinematics.solve_4axis_angle(
-            world_normal.x, world_normal.y, world_normal.z, rotary_axis="Y", prev_angle=0.0
-        )
-        b_deg = ((b_raw + 180.0) % 360.0) - 180.0
-        if abs(b_deg + 180.0) < 1e-6:
-            b_deg = 180.0
-        rot = App.Rotation(App.Vector(0, 1, 0), b_deg)
-        return 0.0, b_deg, 0.0, rot, off_deg, False
-
-    a_deg, c_raw, clamped = kinematics.solve_ac_angles(
+    a_raw, b_raw, c_raw, clamped, off_deg = kinematics.solve_rotary_angles(
         world_normal.x,
         world_normal.y,
         world_normal.z,
         prev_a=0.0,
+        prev_b=0.0,
         prev_c=0.0,
         a_min=a_min,
         a_max=a_max,
+        machine_mode=machine_mode,
     )
-    c_deg = ((c_raw + 180.0) % 360.0) - 180.0
-    if abs(c_deg + 180.0) < 1e-6:
-        c_deg = 180.0
+    a_deg = _wrap_angle_180(a_raw) if "A" in kinematics.get_active_axes(machine_mode) else 0.0
+    b_deg = _wrap_angle_180(b_raw) if "B" in kinematics.get_active_axes(machine_mode) else 0.0
+    c_deg = _wrap_angle_180(c_raw) if "C" in kinematics.get_active_axes(machine_mode) else 0.0
 
-    rot = App.Rotation(App.Vector(1, 0, 0), a_deg).multiply(
-        App.Rotation(App.Vector(0, 0, 1), c_deg)
-    )
+    rot = kinematics.get_alignment_rotation(a_deg, b_deg, c_deg, machine_mode=machine_mode)
+    if kinematics.is_5axis_mode(machine_mode):
+        aligned = rot.multVec(world_normal)
+        if aligned.z < 0.999 and not clamped:
+            App.Console.PrintWarning(
+                f"[My5AxisCAM] Alignment check: aligned normal Z={aligned.z:.4f} for "
+                f"{kinematics.format_angle_readable(a_deg, b_deg, c_deg, machine_mode=machine_mode)}\n"
+            )
+        if clamped:
+            App.Console.PrintWarning(
+                f"[My5AxisCAM] Face normal exceeded tilt limit [{a_min}, {a_max}] deg and was clamped.\n"
+            )
 
-    aligned = rot.multVec(world_normal)
-    if aligned.z < 0.999 and not clamped:
-        App.Console.PrintWarning(
-            f"[My5AxisCAM] Alignment check: aligned normal Z={aligned.z:.4f} for A={a_deg:.2f}, C={c_deg:.2f}\n"
-        )
-    if clamped:
-        App.Console.PrintWarning(
-            f"[My5AxisCAM] Face normal exceeded A-axis limit [{a_min}, {a_max}] deg and was clamped to A={a_deg:.1f}.\n"
-        )
-
-    return a_deg, 0.0, c_deg, rot, 0.0, clamped
+    return a_deg, b_deg, c_deg, rot, off_deg, clamped
 
 
 def _is_cylinder_or_cone_surface(face):
@@ -1137,14 +1145,10 @@ def _get_vert_feed_mm_min(obj, horiz_mm_min):
 
 
 def _format_rotary_params(a_deg, b_deg, c_deg, machine_mode="5Axis_AC", offset_deg=0.0):
-    """Return G0 rotary dictionary omitting unused axis letters in 4-axis modes."""
-    mode = str(machine_mode or "5Axis_AC")
-    off = float(offset_deg)
-    if mode == "4Axis_A_X":
-        return {"A": round(float(a_deg) + off, 3)}
-    if mode == "4Axis_B_Y":
-        return {"B": round(float(b_deg) + off, 3)}
-    return {"A": round(float(a_deg), 3), "C": round(float(c_deg) + off, 3)}
+    """Return G0 rotary dictionary containing only active axis letters for machine_mode."""
+    return kinematics.format_rotary_words(
+        a_deg, b_deg, c_deg, machine_mode=machine_mode, offset_deg=offset_deg, decimals=3
+    )
 
 
 def _build_ocl_cutter(ocl, dia, cutter_kind, corner_rad, stock_allow, cutter_len):
@@ -1637,6 +1641,8 @@ def _emit_indexed_ocl_commands(
     polar_pattern=False,
     polar_count=6,
     polar_span=360.0,
+    pivot_len=0.0,
+    use_rtcp=False,
 ):
     """Emit true 3+2 G-code: single G0 rotary index followed by pure 3-axis G94 X/Y/Z passes.
 
@@ -1707,7 +1713,8 @@ def _emit_indexed_ocl_commands(
     if not body_cmds:
         return []
 
-    use_polar = bool(polar_pattern) and int(polar_count) >= 2
+    p_ax, _ = kinematics.polar_pattern_axis_info(machine_mode)
+    use_polar = (p_ax is not None) and bool(polar_pattern) and int(polar_count) >= 2
     offsets = kinematics.compute_polar_pattern_offsets(int(polar_count), float(polar_span)) if use_polar else [0.0]
 
     cmds = [
@@ -1716,24 +1723,31 @@ def _emit_indexed_ocl_commands(
         Path.Command("G21"),
         Path.Command("G94"),
     ]
+    if use_rtcp:
+        cmds.append(Path.Command("G0", {"Z": cz}))
+        cmds.append(Path.Command("G43.4"))
     for off_deg in offsets:
+        cur_a = float(angle_a) + (off_deg if p_ax == "A" else 0.0)
+        cur_b = float(angle_b) + (off_deg if p_ax == "B" else 0.0)
+        cur_c = float(angle_c) + (off_deg if p_ax == "C" else 0.0)
         cmds.append(Path.Command("G0", {"Z": cz}))
         cmds.append(
             Path.Command(
                 "G0",
-                _format_rotary_params(angle_a, angle_b, angle_c, machine_mode=machine_mode, offset_deg=off_deg),
+                _format_rotary_params(cur_a, cur_b, cur_c, machine_mode=machine_mode, offset_deg=0.0),
             )
         )
-        cmds.extend(body_cmds)
+        mapped = kinematics.transform_aligned_path_commands(
+            body_cmds, cur_a, cur_b, cur_c,
+            pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp, path_mod=Path,
+        )
+        cmds.extend(mapped)
 
     cmds.append(Path.Command("G0", {"Z": cz}))
     if bool(return_to_zero):
-        cmds.append(
-            Path.Command(
-                "G0",
-                _format_rotary_params(0.0, 0.0, 0.0, machine_mode=machine_mode, offset_deg=0.0),
-            )
-        )
+        cmds.append(Path.Command("G0", kinematics.get_zero_rotary_words(machine_mode)))
+    if use_rtcp:
+        cmds.append(Path.Command("G49"))
     return cmds
 
 
@@ -2020,6 +2034,8 @@ def _generate_indexed_ocl_path(obj):
         polar_pattern=bool(getattr(obj, "PolarPattern", False)),
         polar_count=int(getattr(obj, "PolarCount", 6)),
         polar_span=float(getattr(obj, "PolarSpan", 360.0)),
+        pivot_len=pivot_len,
+        use_rtcp=bool(getattr(obj, "UseRTCP", False)),
     )
 
     total_segs = sum(len(segs) for _, segs, _ in all_level_entries)
@@ -2055,11 +2071,13 @@ class IndexOCLProxy:
         polar_count=6,
         polar_span=360.0,
         base_faces=None,
+        use_rtcp=False,
     ):
         obj.Proxy = self
         self._last_stats = {}
         self.init_props(obj)
         obj.MachineMode = str(machine_mode)
+        obj.UseRTCP = bool(use_rtcp)
         obj.AngleA = float(angle_a)
         obj.AngleB = float(angle_b)
         obj.AngleC = float(angle_c)
@@ -2108,8 +2126,17 @@ class IndexOCLProxy:
                 obj.addProperty(ptype, pname, pgroup, pdoc)
                 setattr(obj, pname, pval)
 
+        if not hasattr(obj, "UseRTCP"):
+            obj.addProperty(
+                "App::PropertyBool",
+                "UseRTCP",
+                "Index",
+                "Emit part-space X/Y/Z with G43.4/G49 for controllers with RTCP/TCPC",
+            )
+            obj.UseRTCP = False
+
         enums = [
-            ("MachineMode", "Index", "Machine rotary mode", ["5Axis_AC", "4Axis_A_X", "4Axis_B_Y"], "5Axis_AC"),
+            ("MachineMode", "Index", "Machine kinematic profile", list(kinematics.MACHINE_MODE_KEYS), "5Axis_AC"),
             ("CutterType", "Cutting", "OCL cutter shape override", ["Auto", "Flat", "Ball", "Bullnose"], "Auto"),
             ("PassMode", "Cutting", "Z-stepdown roughing / finishing mode", ["RoughAndFinish", "FinishOnly", "RoughOnly"], "RoughAndFinish"),
             ("ScanDirection", "Cutting", "XY scan direction in indexed frame", ["Auto", "X", "Y", "CrossXY"], "Auto"),
@@ -2120,6 +2147,14 @@ class IndexOCLProxy:
                 obj.addProperty("App::PropertyEnumeration", pname, pgroup, pdoc)
                 setattr(obj, pname, choices)
                 setattr(obj, pname, default_val)
+            elif pname == "MachineMode":
+                try:
+                    cur_v = str(getattr(obj, pname))
+                    if list(obj.getEnumerationsOfProperty(pname)) != list(choices):
+                        setattr(obj, pname, choices)
+                        setattr(obj, pname, cur_v if cur_v in choices else default_val)
+                except Exception:
+                    pass
 
     def onDocumentRestored(self, obj):
         self._last_stats = {}
@@ -2176,6 +2211,7 @@ _INDEX_OCL_SNAPSHOT_PROPS = (
     "PolarCount",
     "PolarSpan",
     "MachineMode",
+    "UseRTCP",
     "AngleA",
     "AngleB",
     "AngleC",
@@ -2447,6 +2483,10 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.clip_below_cb.setChecked(bool(getattr(obj, "ClipBelowFaces", True)))
         adv_layout.addWidget(self.clip_below_cb)
 
+        self.rtcp_cb = QtWidgets.QCheckBox("Use RTCP / TCP Mode (G43.4 — Part-Space XYZ)")
+        self.rtcp_cb.setChecked(bool(getattr(obj, "UseRTCP", False)))
+        adv_layout.addWidget(self.rtcp_cb)
+
         self.ret_zero_cb = QtWidgets.QCheckBox("Return Rotary Axes to 0 deg After Operation")
         self.ret_zero_cb.setChecked(bool(getattr(obj, "ReturnRotaryToZero", True)))
         adv_layout.addWidget(self.ret_zero_cb)
@@ -2521,9 +2561,10 @@ class IndexOCLDialog(QtWidgets.QDialog):
         ui_helpers.set_form_row_visible(self.cut_form, self.stay_down_cb, self.zz_cb.isChecked())
 
         mode = self.mode_cb.currentData() or "5Axis_AC"
-        ui_helpers.set_form_row_visible(self.adv_form, self.a_spin, mode != "4Axis_B_Y")
-        ui_helpers.set_form_row_visible(self.adv_form, self.b_spin, mode == "4Axis_B_Y")
-        ui_helpers.set_form_row_visible(self.adv_form, self.c_spin, mode == "5Axis_AC")
+        active_ax = kinematics.get_active_axes(mode)
+        ui_helpers.set_form_row_visible(self.adv_form, self.a_spin, "A" in active_ax)
+        ui_helpers.set_form_row_visible(self.adv_form, self.b_spin, "B" in active_ax)
+        ui_helpers.set_form_row_visible(self.adv_form, self.c_spin, "C" in active_ax)
 
         p_on = self.polar_cb.isChecked()
         ui_helpers.set_form_row_visible(self.cut_form, self.polar_row, p_on)
@@ -2635,6 +2676,7 @@ class IndexOCLDialog(QtWidgets.QDialog):
         self.obj.PolarCount = self.polar_count_spin.value()
         self.obj.PolarSpan = self.polar_span_spin.value()
         self.obj.MachineMode = self.mode_cb.currentData() or "5Axis_AC"
+        self.obj.UseRTCP = self.rtcp_cb.isChecked()
         self.obj.AngleA = self.a_spin.value()
         self.obj.AngleB = self.b_spin.value()
         self.obj.AngleC = self.c_spin.value()
@@ -2764,6 +2806,7 @@ def _create_indexed_ocl_ops(
     polar_pattern,
     polar_count,
     polar_span,
+    use_rtcp=False,
 ):
     """Create one or more INDEX_OCL3D_* operations directly without TempGeo or task-panel chains."""
     existing_labels = {o.Label for o in doc.Objects}
@@ -2820,6 +2863,7 @@ def _create_indexed_ocl_ops(
             polar_count=polar_count,
             polar_span=polar_span,
             base_faces=face_links,
+            use_rtcp=use_rtcp,
         )
         if App.GuiUp:
             IndexOCLViewProvider(op_obj.ViewObject)
@@ -2898,23 +2942,22 @@ def _solve_camera_alignment(
         axis, machine_mode=machine_mode, a_min=a_min, a_max=a_max
     )
 
-    if machine_mode == "4Axis_A_X":
-        a_deg = _wrap_angle_180(_snap_angle(raw_a, snap_deg) + float(off_a))
-        b_deg, c_deg = 0.0, 0.0
-    elif machine_mode == "4Axis_B_Y":
-        b_deg = _wrap_angle_180(_snap_angle(raw_b, snap_deg) + float(off_b))
-        a_deg, c_deg = 0.0, 0.0
-    else:
-        a_s = _snap_angle(raw_a, snap_deg) + float(off_a)
-        if a_s < float(a_min):
-            a_s = float(a_min)
-            clamped = True
-        elif a_s > float(a_max):
-            a_s = float(a_max)
-            clamped = True
-        a_deg = a_s
-        b_deg = 0.0
-        c_deg = _wrap_angle_180(_snap_angle(raw_c, snap_deg) + float(off_c))
+    active_ax = kinematics.get_active_axes(machine_mode)
+    a_deg = _wrap_angle_180(_snap_angle(raw_a, snap_deg) + float(off_a)) if "A" in active_ax else 0.0
+    b_deg = _wrap_angle_180(_snap_angle(raw_b, snap_deg) + float(off_b)) if "B" in active_ax else 0.0
+    c_deg = _wrap_angle_180(_snap_angle(raw_c, snap_deg) + float(off_c)) if "C" in active_ax else 0.0
+
+    if kinematics.is_5axis_mode(machine_mode):
+        if machine_mode in ("5Axis_AC", "5Axis_AC_HT", "5Axis_AB_Head"):
+            if a_deg < float(a_min):
+                a_deg = float(a_min); clamped = True
+            elif a_deg > float(a_max):
+                a_deg = float(a_max); clamped = True
+        if machine_mode in ("5Axis_BC", "5Axis_BC_HT", "5Axis_AB_Head"):
+            if b_deg < float(a_min):
+                b_deg = float(a_min); clamped = True
+            elif b_deg > float(a_max):
+                b_deg = float(a_max); clamped = True
 
     rot = _rotation_from_index_angles(a_deg, b_deg, c_deg, machine_mode=machine_mode)
     eff_normal = App.Vector(rot.inverted().multVec(App.Vector(0.0, 0.0, 1.0)))
@@ -3228,19 +3271,15 @@ def _group_selected_faces_by_plane(
 
 
 def _format_angle_id(grp, machine_mode):
-    if machine_mode == "4Axis_A_X":
-        return f"A{grp['angle_a']:.0f}"
-    if machine_mode == "4Axis_B_Y":
-        return f"B{grp['angle_b']:.0f}"
-    return f"A{grp['angle_a']:.0f}_C{grp['angle_c']:.0f}"
+    return kinematics.format_angle_id(
+        grp.get("angle_a", 0.0), grp.get("angle_b", 0.0), grp.get("angle_c", 0.0), machine_mode=machine_mode
+    )
 
 
 def _format_angle_readable(grp, machine_mode):
-    if machine_mode == "4Axis_A_X":
-        return f"A={grp['angle_a']:.1f} deg"
-    if machine_mode == "4Axis_B_Y":
-        return f"B={grp['angle_b']:.1f} deg"
-    return f"A={grp['angle_a']:.1f} deg, C={grp['angle_c']:.1f} deg"
+    return kinematics.format_angle_readable(
+        grp.get("angle_a", 0.0), grp.get("angle_b", 0.0), grp.get("angle_c", 0.0), machine_mode=machine_mode
+    )
 
 
 def _get_or_create_group(doc, name, label):
@@ -3273,6 +3312,7 @@ class MultiPositionalQueue(QtCore.QObject):
         polar_pattern=False,
         polar_count=6,
         polar_span=360.0,
+        use_rtcp=False,
     ):
         super().__init__()
         self.doc = doc
@@ -3288,6 +3328,7 @@ class MultiPositionalQueue(QtCore.QObject):
         self.polar_pattern = bool(polar_pattern)
         self.polar_count = max(2, int(polar_count))
         self.polar_span = float(polar_span)
+        self.use_rtcp = bool(use_rtcp)
 
         self.current_idx = 0
         self.created_ops = []
@@ -3501,6 +3542,7 @@ class MultiPositionalQueue(QtCore.QObject):
             polar_pattern=self.polar_pattern,
             polar_count=self.polar_count,
             polar_span=self.polar_span,
+            use_rtcp=self.use_rtcp,
         )
 
         if App.GuiUp:
@@ -3573,6 +3615,7 @@ _last_a_max = 140.0
 _last_pivot_length = 0.0
 _last_return_to_zero = True
 _last_camera_snap = 5.0
+_last_use_rtcp = False
 
 
 def _classify_selection_geometry(sel):
@@ -3638,6 +3681,7 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         default_return_to_zero=True,
         default_align_source="auto",
         default_camera_snap=5.0,
+        default_use_rtcp=False,
     ):
         super().__init__(Gui.getMainWindow())
         self.sel = sel
@@ -3765,6 +3809,13 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
             "Approach through-holes, slots, edge loops, or camera view from the opposite side."
         )
         self.form.addRow("", self.flip_axis_cb)
+
+        self.rtcp_cb = QtWidgets.QCheckBox("Use RTCP / TCP Mode (G43.4 — Part-Space XYZ)")
+        self.rtcp_cb.setChecked(bool(default_use_rtcp))
+        self.rtcp_cb.setToolTip(
+            "Emit part-space X/Y/Z with G43.4/G49 for controllers with RTCP/TCPC."
+        )
+        self.form.addRow("", self.rtcp_cb)
 
         self.ret_zero_cb = QtWidgets.QCheckBox("Return Rotary Axes to 0 deg After Sequence")
         self.ret_zero_cb.setChecked(bool(default_return_to_zero))
@@ -3914,16 +3965,17 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
         align_src = self.align_cb.currentData() or "auto"
         is_cam = (align_src == "camera")
         op_type = self.op_cb.currentText()
-        is_5ax = (mode == "5Axis_AC")
+        is_5ax = kinematics.is_5axis_mode(mode)
+        active_ax = kinematics.get_active_axes(mode)
 
         ui_helpers.set_form_row_visible(self.form, self.cam_row_widget, is_cam)
         ui_helpers.set_form_row_visible(self.form, self.cam_off_widget, is_cam)
-        self.off_a_lbl.setVisible(mode != "4Axis_B_Y")
-        self.off_a_spin.setVisible(mode != "4Axis_B_Y")
-        self.off_b_lbl.setVisible(mode == "4Axis_B_Y")
-        self.off_b_spin.setVisible(mode == "4Axis_B_Y")
-        self.off_c_lbl.setVisible(is_5ax)
-        self.off_c_spin.setVisible(is_5ax)
+        self.off_a_lbl.setVisible("A" in active_ax)
+        self.off_a_spin.setVisible("A" in active_ax)
+        self.off_b_lbl.setVisible("B" in active_ax)
+        self.off_b_spin.setVisible("B" in active_ax)
+        self.off_c_lbl.setVisible("C" in active_ax)
+        self.off_c_spin.setVisible("C" in active_ax)
         ui_helpers.set_form_row_visible(self.form, self.a_min_spin, is_5ax)
         ui_helpers.set_form_row_visible(self.form, self.a_max_spin, is_5ax)
 
@@ -4035,7 +4087,7 @@ class _PositionalAssistantDialog(QtWidgets.QDialog):
                 "3D Surface (OCL) will generate an empty path until OCL is available."
             )
             self.warn_lbl.setVisible(True)
-        elif mode != "5Axis_AC" and max_off > 1.5:
+        elif (not is_5ax) and max_off > 1.5:
             rot_name = "Y (B-axis)" if mode == "4Axis_B_Y" else "X (A-axis)"
             src_lbl = "camera view" if is_cam else "at least one face"
             self.warn_lbl.setText(
@@ -4134,6 +4186,7 @@ def run_normal_positional(sel, job):
         default_return_to_zero=_last_return_to_zero,
         default_align_source=_detect_selection_alignment_default(sel),
         default_camera_snap=_last_camera_snap,
+        default_use_rtcp=_last_use_rtcp,
     )
     dlg.setModal(False)
     dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
@@ -4142,7 +4195,7 @@ def run_normal_positional(sel, job):
 
     def _on_accepted():
         global _active_queue, _last_machine_mode, _last_a_min, _last_a_max
-        global _last_pivot_length, _last_return_to_zero, _last_camera_snap
+        global _last_pivot_length, _last_return_to_zero, _last_camera_snap, _last_use_rtcp
         machine_mode = dlg.mode_cb.currentData() or "5Axis_AC"
         align_src = dlg.align_cb.currentData() or "auto"
         _last_machine_mode = machine_mode
@@ -4151,6 +4204,7 @@ def run_normal_positional(sel, job):
         _last_a_max = float(dlg.a_max_spin.value())
         _last_pivot_length = float(dlg.pivot_spin.value())
         _last_return_to_zero = bool(dlg.ret_zero_cb.isChecked())
+        _last_use_rtcp = bool(dlg.rtcp_cb.isChecked())
         choice = dlg.op_cb.currentText()
         if align_src == "camera":
             choice = "3D Surface (OCL)"
@@ -4160,7 +4214,7 @@ def run_normal_positional(sel, job):
             return
 
         for i, g in enumerate(groups, start=1):
-            if machine_mode != "5Axis_AC" and g.get("off_plane_deg", 0.0) > 1.5:
+            if (not kinematics.is_5axis_mode(machine_mode)) and g.get("off_plane_deg", 0.0) > 1.5:
                 App.Console.PrintWarning(
                     f"[My5AxisCAM] 4-Axis Plane {i}: alignment is {g['off_plane_deg']:.1f} deg off the rotary plane.\n"
                 )
@@ -4182,6 +4236,7 @@ def run_normal_positional(sel, job):
                 polar_pattern=dlg.polar_cb.isChecked(),
                 polar_count=dlg.polar_count_spin.value(),
                 polar_span=dlg.polar_span_spin.value(),
+                use_rtcp=_last_use_rtcp,
             )
             return
 
@@ -4199,6 +4254,7 @@ def run_normal_positional(sel, job):
             polar_pattern=dlg.polar_cb.isChecked(),
             polar_count=dlg.polar_count_spin.value(),
             polar_span=dlg.polar_span_spin.value(),
+            use_rtcp=_last_use_rtcp,
         )
         _active_queue.start()
 

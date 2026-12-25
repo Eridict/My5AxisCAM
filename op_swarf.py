@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Multi-Face 4/5-Axis Swarf Milling Operation (v2.6.2: 5-Axis A/C & 4-Axis X/Y, Geometric Flat-Plane Fast-Path, Concave Corner Bowtie Trimming, Safe Midpoint Lead-In/Out, Spatial-Grid Adjacent-Face Gouge Guard, Ruled-Surface Guard, Non-TCP Linearization & G93)."""
+"""Multi-Face 4/5-Axis Swarf Milling Operation (v2.6.2_Universal: 5-Axis A/C & 4-Axis X/Y, Geometric Flat-Plane Fast-Path, Concave Corner Bowtie Trimming, Safe Midpoint Lead-In/Out, Spatial-Grid Adjacent-Face Gouge Guard, Ruled-Surface Guard, Non-TCP Linearization & G93)."""
 
 import math
 import time
@@ -2341,15 +2341,32 @@ class SwarfObject:
             obj.CutMode = ["Climb", "Conventional", "ZigZagClimbFinish"]
             obj.CutMode = "Climb"
 
+        if not hasattr(obj, "UseRTCP"):
+            obj.addProperty(
+                "App::PropertyBool",
+                "UseRTCP",
+                "CAM",
+                "Emit part-space X/Y/Z with G43.4/G49 for controllers with RTCP/TCPC (skips non-TCP linearization)",
+            )
+            obj.UseRTCP = False
+
         if not hasattr(obj, "MachineMode"):
             obj.addProperty(
                 "App::PropertyEnumeration",
                 "MachineMode",
                 "CAM",
-                "Machine rotary configuration: 5Axis_AC (A+C), 4Axis_A_X (A around X), or 4Axis_B_Y (B around Y)",
+                "Machine kinematic profile (5-Axis Trunnion/Head-Table/Head-Head or 4-Axis X/Y)",
             )
-            obj.MachineMode = ["5Axis_AC", "4Axis_A_X", "4Axis_B_Y"]
+            obj.MachineMode = list(kinematics.MACHINE_MODE_KEYS)
             obj.MachineMode = "5Axis_AC"
+        else:
+            try:
+                cur_mm = str(obj.MachineMode)
+                if list(obj.getEnumerationsOfProperty("MachineMode")) != list(kinematics.MACHINE_MODE_KEYS):
+                    obj.MachineMode = list(kinematics.MACHINE_MODE_KEYS)
+                    obj.MachineMode = cur_mm if cur_mm in kinematics.MACHINE_MODE_KEYS else "5Axis_AC"
+            except Exception:
+                pass
 
     def onDocumentRestored(self, obj):
         self._obs_cache_key = None
@@ -2384,16 +2401,19 @@ class SwarfObject:
 
         t_start = time.perf_counter()
         use_g93_global = bool(getattr(obj, "UseInverseTime", False))
-        lin_nontcp = bool(getattr(obj, "LinearizeNonTCP", True))
+        use_rtcp = bool(getattr(obj, "UseRTCP", False))
+        lin_nontcp = False if use_rtcp else bool(getattr(obj, "LinearizeNonTCP", True))
         lin_tol = max(0.001, float(getattr(obj, "LinearizeTol", 0.01)))
         chain_tangent = bool(getattr(obj, "ChainTangentFaces", True))
         pass_mode = str(getattr(obj, "PassMode", "SingleFinish"))
         cut_mode = str(getattr(obj, "CutMode", "Climb"))
         lead_ext = max(0.0, float(getattr(obj, "LeadExtension", 2.0)))
-        pivot_len = float(obj.PivotLength)
+        pivot_len = 0.0 if use_rtcp else float(obj.PivotLength)
         a_min, a_max = float(obj.AMin), float(obj.AMax)
         start_c = float(obj.StartC)
         machine_mode = str(getattr(obj, "MachineMode", "5Axis_AC"))
+        prof = kinematics.get_machine_profile(machine_mode)
+        need_axis_retract = use_rtcp or (prof["kin"] != "table_table")
 
         parent_job = cam_common.find_parent_job(obj)
         stock_corners = cam_common.get_stock_corners(parent_job, as_vectors=True)
@@ -2553,7 +2573,7 @@ class SwarfObject:
                                 v_unit.x, v_unit.y, v_unit.z,
                                 prev_a=prev_a_s, prev_b=prev_b_s, prev_c=prev_c_s,
                                 pivot_len=pivot_len, a_min=a_min, a_max=a_max,
-                                machine_mode=machine_mode,
+                                machine_mode=machine_mode, use_rtcp=use_rtcp,
                             )
                             if clamped:
                                 total_clamped += 1
@@ -2631,7 +2651,11 @@ class SwarfObject:
 
                     if solved_segs:
                         current_machine_abc = (prev_a_s, prev_b_s, prev_c_s)
-                        solved_laps.append({"segments": solved_segs})
+                        v_lap_start = lap_segs[0]["pts"][0][1]
+                        v_lap_end = lap_segs[-1]["pts"][-1][1]
+                        solved_laps.append(
+                            {"segments": solved_segs, "v_start": v_lap_start, "v_end": v_lap_end}
+                        )
         t_laps = time.perf_counter()
 
         if total_collapsed_passes > 0:
@@ -2664,7 +2688,7 @@ class SwarfObject:
                 f"[My5AxisCAM] Swarf Adjacent-Face Guard: {total_side_hits} station(s) show flank/body "
                 f"interference with a neighboring wall or blade — check tool diameter and verify in 5X Sim!\n"
             )
-        if machine_mode != "5Axis_AC" and max_off_plane_deg > 1.5:
+        if (not kinematics.is_5axis_mode(machine_mode)) and max_off_plane_deg > 1.5:
             rot_lbl = "Y (B-axis)" if machine_mode == "4Axis_B_Y" else "X (A-axis)"
             App.Console.PrintWarning(
                 f"[My5AxisCAM] 4-Axis Swarf ({rot_lbl}): selected wall leans {max_off_plane_deg:.1f} deg "
@@ -2675,13 +2699,18 @@ class SwarfObject:
             obj.Path = Path.Path([])
             return
 
-        stock_swing_z = cam_common.compute_stock_swing_clearance(stock_corners, pivot_len=pivot_len, margin=5.0)
-        clearance_z = round(max(float(obj.ClearanceHeight), max_pose_z + 5.0, stock_swing_z), 4)
+        if use_rtcp:
+            stock_z_top = max((c.z for c in stock_corners), default=-1e9) + 10.0 if stock_corners else -1e9
+            clearance_z = round(max(float(obj.ClearanceHeight), max_pose_z + 5.0, stock_z_top), 4)
+        else:
+            stock_swing_z = cam_common.compute_stock_swing_clearance(stock_corners, pivot_len=pivot_len, margin=5.0)
+            clearance_z = round(max(float(obj.ClearanceHeight), max_pose_z + 5.0, stock_swing_z), 4)
         safe_z = round(float(obj.SafeHeight), 4)
 
         t_end_prep = time.perf_counter()
+        rtcp_tag = " [RTCP]" if use_rtcp else ""
         App.Console.PrintMessage(
-            f"[My5AxisCAM] Swarf ({pass_mode}): {len(face_models)} face(s) ({planar_face_count} planar) "
+            f"[My5AxisCAM] Swarf ({pass_mode}, {machine_mode}{rtcp_tag}): {len(face_models)} face(s) ({planar_face_count} planar) "
             f"in {len(chains)} chain(s), {len(solved_laps)} pass(es), "
             f"CutMode={cut_mode}, Feed={feed_mm_min:.1f} mm/min | "
             f"Time {t_end_prep - t_start:.2f}s (obs={t_obs - t_start:.2f}s, "
@@ -2696,15 +2725,16 @@ class SwarfObject:
             Path.Command("G94"),
             Path.Command("G0", {"Z": clearance_z}),
         ]
+        if use_rtcp:
+            cmds.append(Path.Command("G43.4"))
 
         in_g93 = False
 
         def _rot_dict(a_val, b_val, c_val):
-            if machine_mode == "4Axis_A_X":
-                return {"A": round(a_val, 4)}
-            if machine_mode == "4Axis_B_Y":
-                return {"B": round(b_val, 4)}
-            return {"A": round(a_val, 4), "C": round(c_val, 4)}
+            return kinematics.format_rotary_words(a_val, b_val, c_val, machine_mode=machine_mode, decimals=4)
+
+        prev_lap_end_pose = None
+        prev_lap_v_end = None
 
         for lap_idx, lap in enumerate(solved_laps):
             segs = lap["segments"]
@@ -2716,20 +2746,44 @@ class SwarfObject:
                 in_g93 = False
 
             if lap_idx > 0:
+                if need_axis_retract and prev_lap_end_pose is not None and prev_lap_v_end is not None:
+                    pull_r = cam_common.compute_along_axis_clear_distance(
+                        prev_lap_end_pose[6], prev_lap_v_end, stock_corners, margin=3.0, min_pull=5.0
+                    )
+                    p_ret_part = prev_lap_end_pose[6] + (prev_lap_v_end * pull_r)
+                    rx, ry, rz = kinematics.forward_machine_transform(
+                        prev_lap_end_pose[3], prev_lap_end_pose[4], prev_lap_end_pose[5],
+                        p_ret_part.x, p_ret_part.y, p_ret_part.z,
+                        pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
+                    )
+                    cmds.append(Path.Command("G0", {"X": round(rx, 4), "Y": round(ry, 4), "Z": round(rz, 4)}))
                 cmds.append(Path.Command("G0", {"Z": clearance_z}))
 
             cmds.append(Path.Command("G0", _rot_dict(a0, b0, c0)))
-            cmds.append(Path.Command("G0", {"X": round(x0, 4), "Y": round(y0, 4)}))
-            rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
-                stock_corners, a0, b0, c0, pivot_len=pivot_len, machine_mode=machine_mode
-            )
-            approach_z = max(
-                safe_z,
-                (rot_stock_zmax + 3.0) if rot_stock_zmax is not None else safe_z,
-                z0 + 3.0,
-            )
-            if approach_z > z0 + 0.5 and approach_z < clearance_z - 0.5:
-                cmds.append(Path.Command("G0", {"Z": round(approach_z, 4)}))
+            if need_axis_retract and lap.get("v_start") is not None:
+                v_st = lap["v_start"]
+                pull_a = cam_common.compute_along_axis_clear_distance(
+                    p_off0, v_st, stock_corners, margin=3.0, min_pull=5.0
+                )
+                p_app_part = p_off0 + (v_st * pull_a)
+                ax, ay, az = kinematics.forward_machine_transform(
+                    a0, b0, c0, p_app_part.x, p_app_part.y, p_app_part.z,
+                    pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
+                )
+                cmds.append(Path.Command("G0", {"X": round(ax, 4), "Y": round(ay, 4)}))
+                cmds.append(Path.Command("G0", {"Z": round(az, 4)}))
+            else:
+                cmds.append(Path.Command("G0", {"X": round(x0, 4), "Y": round(y0, 4)}))
+                rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
+                    stock_corners, a0, b0, c0, pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp
+                )
+                approach_z = max(
+                    safe_z,
+                    (rot_stock_zmax + 3.0) if rot_stock_zmax is not None else safe_z,
+                    z0 + 3.0,
+                )
+                if approach_z > z0 + 0.5 and approach_z < clearance_z - 0.5:
+                    cmds.append(Path.Command("G0", {"Z": round(approach_z, 4)}))
 
             cmds.append(
                 Path.Command(
@@ -2783,11 +2837,27 @@ class SwarfObject:
 
 
 
+            prev_lap_end_pose = segs[-1]["poses"][-1]
+            prev_lap_v_end = lap.get("v_end")
+
         if in_g93:
             cmds.append(Path.Command("G94"))
+        if need_axis_retract and prev_lap_end_pose is not None and prev_lap_v_end is not None:
+            pull_r = cam_common.compute_along_axis_clear_distance(
+                prev_lap_end_pose[6], prev_lap_v_end, stock_corners, margin=3.0, min_pull=5.0
+            )
+            p_ret_part = prev_lap_end_pose[6] + (prev_lap_v_end * pull_r)
+            rx, ry, rz = kinematics.forward_machine_transform(
+                prev_lap_end_pose[3], prev_lap_end_pose[4], prev_lap_end_pose[5],
+                p_ret_part.x, p_ret_part.y, p_ret_part.z,
+                pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
+            )
+            cmds.append(Path.Command("G0", {"X": round(rx, 4), "Y": round(ry, 4), "Z": round(rz, 4)}))
         cmds.append(Path.Command("G0", {"Z": clearance_z}))
         if bool(getattr(obj, "ReturnRotaryToZero", True)):
-            cmds.append(Path.Command("G0", _rot_dict(0.0, 0.0, 0.0)))
+            cmds.append(Path.Command("G0", kinematics.get_zero_rotary_words(machine_mode)))
+        if use_rtcp:
+            cmds.append(Path.Command("G49"))
         obj.Path = Path.Path(cmds)
 
 
@@ -2832,6 +2902,7 @@ _SWARF_SNAPSHOT_PROPS = (
     "AvoidAdjacentGouge",
     "ChainTangentFaces",
     "MachineMode",
+    "UseRTCP",
     "PivotLength",
     "AMin",
     "AMax",
@@ -3048,14 +3119,20 @@ class SwarfDialog(QtWidgets.QDialog):
         for val, label in kinematics.MACHINE_MODES:
             self.machine_mode_cb.addItem(label, val)
         self.machine_mode_cb.setToolTip(
-            "5-Axis: uses both A (tilt around X) and C (rotary around Z).\n"
-            "4-Axis Around X: emits only A (continuous 360 deg, no C word).\n"
-            "4-Axis Around Y: emits only B (continuous 360 deg, no A/C words)."
+            "Select your 5-Axis (A/C, B/C, Head-Table, A/B Head) or 4-Axis (X or Y) machine profile."
         )
         cur_mm = str(getattr(obj, "MachineMode", "5Axis_AC"))
         idx_mm = self.machine_mode_cb.findData(cur_mm)
         self.machine_mode_cb.setCurrentIndex(idx_mm if idx_mm >= 0 else 0)
-        self.adv_form.addRow("Machine Mode:", self.machine_mode_cb)
+        self.adv_form.addRow("Machine Profile:", self.machine_mode_cb)
+
+        self.rtcp_cb = QtWidgets.QCheckBox("Use RTCP / TCP Mode (G43.4 — Part-Space XYZ)")
+        self.rtcp_cb.setChecked(bool(getattr(obj, "UseRTCP", False)))
+        self.rtcp_cb.setToolTip(
+            "For controllers with active RTCP/TCPC (LinuxCNC, Fanuc, Masso, Haas): emits part-space "
+            "X/Y/Z with G43.4/G49 and skips non-TCP linearization."
+        )
+        self.adv_form.addRow("", self.rtcp_cb)
 
         self.p_in = QtWidgets.QDoubleSpinBox()
         self.p_in.setRange(-2000.0, 2000.0)
@@ -3075,7 +3152,8 @@ class SwarfDialog(QtWidgets.QDialog):
         self.a_max.setSuffix(" deg")
         self.a_max.setValue(float(obj.AMax))
         self.a_limits_row, _ = ui_helpers.make_pair_row(self.a_min, "Max:", self.a_max)
-        self.adv_form.addRow("A-Axis Limits (Min):", self.a_limits_row)
+        self.tilt_limits_lbl = QtWidgets.QLabel("A-Axis Limits (Min):")
+        self.adv_form.addRow(self.tilt_limits_lbl, self.a_limits_row)
 
         self.step_in = QtWidgets.QSpinBox()
         self.step_in.setRange(2, 10000)
@@ -3115,6 +3193,7 @@ class SwarfDialog(QtWidgets.QDialog):
         self.pass_mode_cb.currentIndexChanged.connect(self._sync_mode_widgets)
         self.auto_stock_cb.toggled.connect(self._sync_mode_widgets)
         self.machine_mode_cb.currentIndexChanged.connect(self._sync_mode_widgets)
+        self.rtcp_cb.toggled.connect(self._sync_mode_widgets)
         if self.face_picker.facesChanged is not None:
             self.face_picker.facesChanged.connect(self._update_title)
         self._update_title(self.face_picker.face_count())
@@ -3138,8 +3217,13 @@ class SwarfDialog(QtWidgets.QDialog):
         ui_helpers.set_form_row_visible(self.cut_form, self.auto_stock_warn_lbl, is_radial and auto_st)
         ui_helpers.set_form_row_visible(self.cut_form, self.rad_stock, is_radial and (not auto_st))
         ui_helpers.set_form_row_visible(self.cut_form, self.fin_allow, is_radial)
-        is_5ax = ((self.machine_mode_cb.currentData() or "5Axis_AC") == "5Axis_AC")
+        m_mode = self.machine_mode_cb.currentData() or "5Axis_AC"
+        is_5ax = kinematics.is_5axis_mode(m_mode)
         ui_helpers.set_form_row_visible(self.adv_form, self.a_limits_row, is_5ax)
+        self.tilt_limits_lbl.setText(f"{kinematics.get_tilt_limit_label(m_mode)} Limits (Min):")
+        rtcp_on = self.rtcp_cb.isChecked()
+        self.p_in.setEnabled(not rtcp_on)
+        self.lin_tol.setEnabled(not rtcp_on)
 
     def apply_changes(self):
         if not ui_helpers.is_obj_alive(self.obj):
@@ -3163,6 +3247,7 @@ class SwarfDialog(QtWidgets.QDialog):
         self.obj.AvoidAdjacentGouge = self.avoid_adj_cb.isChecked()
         self.obj.ChainTangentFaces = self.chain_cb.isChecked()
         self.obj.MachineMode = self.machine_mode_cb.currentData() or "5Axis_AC"
+        self.obj.UseRTCP = self.rtcp_cb.isChecked()
         self.obj.PivotLength = self.p_in.value()
         self.obj.AMin = self.a_min.value()
         self.obj.AMax = self.a_max.value()

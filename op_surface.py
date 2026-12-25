@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.2 [EXPERIMENTAL] Continuous 4/5-Axis Ball-Nose Surfacer for Compound Curves & Fan Blades.
+"""My5AxisCAM v2.6.2_Universal [EXPERIMENTAL] Continuous 4/5-Axis Ball-Nose Surfacer for Compound Curves & Fan Blades.
 
 Supports three point-generation engines feeding one unified 5-axis ball-center -> tilted-tip pipeline:
  1. DirectUVFlowline — Zero-dependency B-Rep UV flowlines (handles twisted/cupped/undercut blades).
@@ -934,6 +934,7 @@ def compute_safe_lead_in_pose(
     machine_mode="5Axis_AC",
     lead_in_mm=1.5,
     obstacle_tris=None,
+    use_rtcp=False,
 ):
     """Compute a gentle tangential + axial lead-in machine pose (mx, my, mz) at fixed (a0, b0, c_ang0).
 
@@ -978,16 +979,9 @@ def compute_safe_lead_in_pose(
         c_lead[1] - v_u[1] * float(tool_rad),
         c_lead[2] - v_u[2] * float(tool_rad),
     )
-    if machine_mode == "4Axis_A_X":
-        return kinematics.rotary_4axis_transform(
-            a0, p_tip[0], p_tip[1], p_tip[2], rotary_axis="X", pivot_len=pivot_len
-        )
-    if machine_mode == "4Axis_B_Y":
-        return kinematics.rotary_4axis_transform(
-            b0, p_tip[0], p_tip[1], p_tip[2], rotary_axis="Y", pivot_len=pivot_len
-        )
-    return kinematics.head_head_transform(
-        a0, c_ang0, p_tip[0], p_tip[1], p_tip[2], pivot_len=pivot_len
+    return kinematics.forward_machine_transform(
+        a0, b0, c_ang0, p_tip[0], p_tip[1], p_tip[2],
+        pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
     )
 
 
@@ -2175,16 +2169,12 @@ def compute_camera_blended_axis(
 def compute_camera_ik_seed(cam_axis, start_c=0.0, machine_mode="5Axis_AC", a_min=-140.0, a_max=140.0):
     """Return initial (seed_a, seed_b, seed_c) from cam_axis so IK starts on the viewed trunnion side."""
     vx, vy, vz = kinematics.project_axis_to_machine_mode(cam_axis, machine_mode=machine_mode)
-    if machine_mode == "4Axis_A_X":
-        a_deg, _ = kinematics.solve_4axis_angle(vx, vy, vz, rotary_axis="X", prev_angle=0.0)
-        return a_deg, 0.0, 0.0
-    if machine_mode == "4Axis_B_Y":
-        b_deg, _ = kinematics.solve_4axis_angle(vx, vy, vz, rotary_axis="Y", prev_angle=0.0)
-        return 0.0, b_deg, 0.0
-    a_deg, c_deg, _ = kinematics.solve_ac_angles(
-        vx, vy, vz, prev_a=0.0, prev_c=float(start_c), a_min=a_min, a_max=a_max
+    a_deg, b_deg, c_deg, _, _ = kinematics.solve_rotary_angles(
+        vx, vy, vz,
+        prev_a=0.0, prev_b=0.0, prev_c=float(start_c),
+        a_min=a_min, a_max=a_max, machine_mode=machine_mode,
     )
-    return a_deg, 0.0, c_deg
+    return a_deg, b_deg, c_deg
 
 
 def _generate_ocl_dropcutter_passes(targets, obj, tool_rad, stock_allowance):
@@ -2507,15 +2497,32 @@ class Surface5XProxy:
             except Exception:
                 pass
 
+        if not hasattr(obj, "UseRTCP"):
+            obj.addProperty(
+                "App::PropertyBool",
+                "UseRTCP",
+                "Kinematics",
+                "Emit part-space X/Y/Z with G43.4/G49 for controllers with RTCP/TCPC (skips non-TCP linearization)",
+            )
+            obj.UseRTCP = False
+
         if not hasattr(obj, "MachineMode"):
             obj.addProperty(
                 "App::PropertyEnumeration",
                 "MachineMode",
                 "Kinematics",
-                "Machine rotary mode: 5Axis_AC (A+C), 4Axis_A_X (A around X), or 4Axis_B_Y (B around Y)",
+                "Machine kinematic profile (5-Axis Trunnion/Head-Table/Head-Head or 4-Axis X/Y)",
             )
-            obj.MachineMode = ["5Axis_AC", "4Axis_A_X", "4Axis_B_Y"]
+            obj.MachineMode = list(kinematics.MACHINE_MODE_KEYS)
             obj.MachineMode = "5Axis_AC"
+        else:
+            try:
+                cur_mm = str(obj.MachineMode)
+                if list(obj.getEnumerationsOfProperty("MachineMode")) != list(kinematics.MACHINE_MODE_KEYS):
+                    obj.MachineMode = list(kinematics.MACHINE_MODE_KEYS)
+                    obj.MachineMode = cur_mm if cur_mm in kinematics.MACHINE_MODE_KEYS else "5Axis_AC"
+            except Exception:
+                pass
 
     def onDocumentRestored(self, obj):
         self._last_porcupine_samples = []
@@ -2557,10 +2564,13 @@ class Surface5XProxy:
 
         feed_mm_min = cam_common.get_feedrate_mm_min(obj, default=400.0)
         f_norm_internal = round(feed_mm_min / 60.0, 4)
-        pivot_len = float(obj.PivotLength)
+        use_rtcp = bool(getattr(obj, "UseRTCP", False))
+        pivot_len = 0.0 if use_rtcp else float(obj.PivotLength)
         a_min, a_max = float(obj.AMin), float(obj.AMax)
         start_c = float(obj.StartC)
         machine_mode = str(getattr(obj, "MachineMode", "5Axis_AC"))
+        prof = kinematics.get_machine_profile(machine_mode)
+        need_axis_retract = use_rtcp or (prof["kin"] != "table_table")
         lead_deg = float(obj.LeadAngle)
         tilt_deg = float(obj.TiltAngle)
         tilt_mode = str(getattr(obj, "TiltMode", "LeadTilt"))
@@ -2575,7 +2585,7 @@ class Surface5XProxy:
         )
         pole_avoid = float(getattr(obj, "PoleAvoidDeg", 3.0))
         smooth_passes = int(getattr(obj, "SmoothAxisPasses", 2))
-        lin_nontcp = bool(getattr(obj, "LinearizeNonTCP", True))
+        lin_nontcp = False if use_rtcp else bool(getattr(obj, "LinearizeNonTCP", True))
         lin_tol = max(0.001, float(getattr(obj, "LinearizeTol", 0.01)))
         use_g93 = bool(getattr(obj, "UseInverseTime", True))
         stock_allow = float(getattr(obj, "StockAllowance", 0.0))
@@ -2754,7 +2764,7 @@ class Surface5XProxy:
                 nom_axes.append(v_ax)
 
             axes = smooth_axis_sequence(nom_axes, passes=smooth_passes)
-            if machine_mode != "5Axis_AC":
+            if not kinematics.is_5axis_mode(machine_mode):
                 axes = [kinematics.project_axis_to_machine_mode(ax, machine_mode=machine_mode) for ax in axes]
 
             # Read-only vectorized BLAS shank collision diagnostic (never modifies tool axis)
@@ -2825,6 +2835,7 @@ class Surface5XProxy:
                         prev_a=cur_a, prev_b=cur_b, prev_c=cur_c,
                         pivot_len=pivot_len, tool_rad=tool_rad,
                         a_min=a_min, a_max=a_max, machine_mode=machine_mode,
+                        use_rtcp=use_rtcp,
                     )
                     if clamped:
                         total_clamped += 1
@@ -2938,8 +2949,12 @@ class Surface5XProxy:
             )
 
         stock_corners = cam_common.get_stock_corners(parent_job)
-        stock_swing_z = cam_common.compute_stock_swing_clearance(stock_corners, pivot_len=pivot_len, margin=5.0)
-        clearance_z = round(max(float(obj.ClearanceHeight), max_pose_z + 5.0, stock_swing_z), 4)
+        if use_rtcp:
+            stock_z_top = max((c[2] for c in stock_corners), default=-1e9) + 10.0 if stock_corners else -1e9
+            clearance_z = round(max(float(obj.ClearanceHeight), max_pose_z + 5.0, stock_z_top), 4)
+        else:
+            stock_swing_z = cam_common.compute_stock_swing_clearance(stock_corners, pivot_len=pivot_len, margin=5.0)
+            clearance_z = round(max(float(obj.ClearanceHeight), max_pose_z + 5.0, stock_swing_z), 4)
         safe_z = round(float(obj.SafeHeight), 4)
         max_stay_dist = max(6.0, float(tool_rad) * 3.0, float(getattr(obj, "Stepover", 1.0)) * 2.5)
 
@@ -2950,6 +2965,8 @@ class Surface5XProxy:
             Path.Command("G94"),
             Path.Command("G0", {"Z": clearance_z}),
         ]
+        if use_rtcp:
+            header_cmds.append(Path.Command("G43.4"))
         cmds = []
 
         in_g93 = False
@@ -2957,11 +2974,7 @@ class Surface5XProxy:
         prev_pass_info = None
 
         def _rot_dict(a_val, b_val, c_val):
-            if machine_mode == "4Axis_A_X":
-                return {"A": round(a_val, 4)}
-            if machine_mode == "4Axis_B_Y":
-                return {"B": round(b_val, 4)}
-            return {"A": round(a_val, 4), "C": round(c_val, 4)}
+            return kinematics.format_rotary_words(a_val, b_val, c_val, machine_mode=machine_mode, decimals=4)
 
         def _emit_cut_move(mx, my, mz, ma, mb, mc, p_tip, prev_tip, prev_a, prev_b, prev_c):
             if use_g93:
@@ -3047,6 +3060,19 @@ class Surface5XProxy:
                     cmds.append(Path.Command("G94"))
                     in_g93 = False
                 if p_idx > 0:
+                    if need_axis_retract and prev_pass_info is not None:
+                        pe = prev_pass_info["poses"][-1]
+                        ve = prev_pass_info["v_end"]
+                        pull_r = cam_common.compute_along_axis_clear_distance(
+                            pe[6], ve, stock_corners, margin=3.0, min_pull=5.0
+                        )
+                        pe_xyz = kinematics._to_xyz(pe[6])
+                        pr_part = kinematics._v_add(pe_xyz, kinematics._v_scale(ve, pull_r))
+                        rx, ry, rz = kinematics.forward_machine_transform(
+                            pe[3], pe[4], pe[5], pr_part[0], pr_part[1], pr_part[2],
+                            pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
+                        )
+                        cmds.append(Path.Command("G0", {"X": round(rx, 4), "Y": round(ry, 4), "Z": round(rz, 4)}))
                     cmds.append(Path.Command("G0", {"Z": clearance_z}))
                 cmds.append(Path.Command("G0", _rot_dict(a0, b0, c0)))
                 lead_pose = compute_safe_lead_in_pose(
@@ -3061,47 +3087,66 @@ class Surface5XProxy:
                     machine_mode=machine_mode,
                     lead_in_mm=lead_in_mm,
                     obstacle_tris=active_obs_tris,
+                    use_rtcp=use_rtcp,
                 )
-                rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
-                    stock_corners, a0, b0, c0, pivot_len=pivot_len, machine_mode=machine_mode
-                )
-                if lead_pose is not None:
-                    lx, ly, lz = lead_pose
-                    cmds.append(Path.Command("G0", {"X": round(lx, 4), "Y": round(ly, 4)}))
-                    approach_z = max(
-                        safe_z,
-                        (rot_stock_zmax + 3.0) if rot_stock_zmax is not None else safe_z,
-                        max(z0, lz) + 3.0,
+                if need_axis_retract:
+                    vs0 = pinfo["v_start"]
+                    p0_xyz = kinematics._to_xyz(p_tip0)
+                    pull_a = cam_common.compute_along_axis_clear_distance(
+                        p0_xyz, vs0, stock_corners, margin=3.0, min_pull=5.0
                     )
-                    if approach_z > max(z0, lz) + 0.5 and approach_z < clearance_z - 0.5:
-                        cmds.append(Path.Command("G0", {"Z": round(approach_z, 4)}))
-                    cmds.append(
-                        Path.Command(
-                            "G1",
-                            {"X": round(lx, 4), "Y": round(ly, 4), "Z": round(lz, 4), "F": f_norm_internal},
-                        )
+                    pa_part = kinematics._v_add(p0_xyz, kinematics._v_scale(vs0, pull_a))
+                    ax, ay, az = kinematics.forward_machine_transform(
+                        a0, b0, c0, pa_part[0], pa_part[1], pa_part[2],
+                        pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
                     )
-                    cmds.append(
-                        Path.Command(
-                            "G1",
-                            {"X": round(x0, 4), "Y": round(y0, 4), "Z": round(z0, 4), "F": f_norm_internal},
-                        )
-                    )
+                    cmds.append(Path.Command("G0", {"X": round(ax, 4), "Y": round(ay, 4)}))
+                    cmds.append(Path.Command("G0", {"Z": round(az, 4)}))
+                    if lead_pose is not None:
+                        lx, ly, lz = lead_pose
+                        cmds.append(Path.Command("G1", {"X": round(lx, 4), "Y": round(ly, 4), "Z": round(lz, 4), "F": f_norm_internal}))
+                    cmds.append(Path.Command("G1", {"X": round(x0, 4), "Y": round(y0, 4), "Z": round(z0, 4), "F": f_norm_internal}))
                 else:
-                    cmds.append(Path.Command("G0", {"X": round(x0, 4), "Y": round(y0, 4)}))
-                    approach_z = max(
-                        safe_z,
-                        (rot_stock_zmax + 3.0) if rot_stock_zmax is not None else safe_z,
-                        z0 + 3.0,
+                    rot_stock_zmax = cam_common.compute_tilted_stock_zmax(
+                        stock_corners, a0, b0, c0, pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp
                     )
-                    if approach_z > z0 + 0.5 and approach_z < clearance_z - 0.5:
-                        cmds.append(Path.Command("G0", {"Z": round(approach_z, 4)}))
-                    cmds.append(
-                        Path.Command(
-                            "G1",
-                            {"X": round(x0, 4), "Y": round(y0, 4), "Z": round(z0, 4), "F": f_norm_internal},
+                    if lead_pose is not None:
+                        lx, ly, lz = lead_pose
+                        cmds.append(Path.Command("G0", {"X": round(lx, 4), "Y": round(ly, 4)}))
+                        approach_z = max(
+                            safe_z,
+                            (rot_stock_zmax + 3.0) if rot_stock_zmax is not None else safe_z,
+                            max(z0, lz) + 3.0,
                         )
-                    )
+                        if approach_z > max(z0, lz) + 0.5 and approach_z < clearance_z - 0.5:
+                            cmds.append(Path.Command("G0", {"Z": round(approach_z, 4)}))
+                        cmds.append(
+                            Path.Command(
+                                "G1",
+                                {"X": round(lx, 4), "Y": round(ly, 4), "Z": round(lz, 4), "F": f_norm_internal},
+                            )
+                        )
+                        cmds.append(
+                            Path.Command(
+                                "G1",
+                                {"X": round(x0, 4), "Y": round(y0, 4), "Z": round(z0, 4), "F": f_norm_internal},
+                            )
+                        )
+                    else:
+                        cmds.append(Path.Command("G0", {"X": round(x0, 4), "Y": round(y0, 4)}))
+                        approach_z = max(
+                            safe_z,
+                            (rot_stock_zmax + 3.0) if rot_stock_zmax is not None else safe_z,
+                            z0 + 3.0,
+                        )
+                        if approach_z > z0 + 0.5 and approach_z < clearance_z - 0.5:
+                            cmds.append(Path.Command("G0", {"Z": round(approach_z, 4)}))
+                        cmds.append(
+                            Path.Command(
+                                "G1",
+                                {"X": round(x0, 4), "Y": round(y0, 4), "Z": round(z0, 4), "F": f_norm_internal},
+                            )
+                        )
                 if use_g93:
                     cmds.append(Path.Command("G93"))
                     in_g93 = True
@@ -3117,6 +3162,19 @@ class Surface5XProxy:
 
         if in_g93:
             cmds.append(Path.Command("G94"))
+        if need_axis_retract and prev_pass_info is not None:
+            pe = prev_pass_info["poses"][-1]
+            ve = prev_pass_info["v_end"]
+            pull_r = cam_common.compute_along_axis_clear_distance(
+                pe[6], ve, stock_corners, margin=3.0, min_pull=5.0
+            )
+            pe_xyz = kinematics._to_xyz(pe[6])
+            pr_part = kinematics._v_add(pe_xyz, kinematics._v_scale(ve, pull_r))
+            rx, ry, rz = kinematics.forward_machine_transform(
+                pe[3], pe[4], pe[5], pr_part[0], pr_part[1], pr_part[2],
+                pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
+            )
+            cmds.append(Path.Command("G0", {"X": round(rx, 4), "Y": round(ry, 4), "Z": round(rz, 4)}))
         if bool(getattr(obj, "PolarPattern", False)) and int(getattr(obj, "PolarCount", 1)) >= 2:
             cmds = kinematics.apply_polar_pattern_to_commands(
                 cmds,
@@ -3125,11 +3183,14 @@ class Surface5XProxy:
                 span_deg=float(getattr(obj, "PolarSpan", 360.0)),
                 clearance_z=clearance_z,
                 path_mod=Path,
+                use_rtcp=use_rtcp,
             )
         final_cmds = header_cmds + cmds
         final_cmds.append(Path.Command("G0", {"Z": clearance_z}))
         if bool(getattr(obj, "ReturnRotaryToZero", True)):
-            final_cmds.append(Path.Command("G0", _rot_dict(0.0, 0.0, 0.0)))
+            final_cmds.append(Path.Command("G0", kinematics.get_zero_rotary_words(machine_mode)))
+        if use_rtcp:
+            final_cmds.append(Path.Command("G49"))
         obj.Path = Path.Path(final_cmds)
 
         t_end = time.perf_counter()
@@ -3202,6 +3263,7 @@ _SURFACE_SNAPSHOT_PROPS = (
     "PolarCount",
     "PolarSpan",
     "MachineMode",
+    "UseRTCP",
     "PivotLength",
     "AMin",
     "AMax",
@@ -3544,14 +3606,20 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         for val, label in kinematics.MACHINE_MODES:
             self.machine_mode_cb.addItem(label, val)
         self.machine_mode_cb.setToolTip(
-            "5-Axis: uses A (around X) + C (around Z).\n"
-            "4-Axis Around X: projects tool axis into YZ plane, emits only A (continuous 360 deg).\n"
-            "4-Axis Around Y: projects tool axis into XZ plane, emits only B (continuous 360 deg)."
+            "Select your 5-Axis (A/C, B/C, Head-Table, A/B Head) or 4-Axis (X or Y) machine profile."
         )
         cur_mm = str(getattr(obj, "MachineMode", "5Axis_AC"))
         idx_mm = self.machine_mode_cb.findData(cur_mm)
         self.machine_mode_cb.setCurrentIndex(idx_mm if idx_mm >= 0 else 0)
-        self.adv_form.addRow("Machine Mode:", self.machine_mode_cb)
+        self.adv_form.addRow("Machine Profile:", self.machine_mode_cb)
+
+        self.rtcp_cb = QtWidgets.QCheckBox("Use RTCP / TCP Mode (G43.4 — Part-Space XYZ)")
+        self.rtcp_cb.setChecked(bool(getattr(obj, "UseRTCP", False)))
+        self.rtcp_cb.setToolTip(
+            "For controllers with active RTCP/TCPC (LinuxCNC, Fanuc, Masso, Haas): emits part-space "
+            "X/Y/Z with G43.4/G49 and skips non-TCP linearization."
+        )
+        self.adv_form.addRow("", self.rtcp_cb)
 
         self.flute_spin = QtWidgets.QDoubleSpinBox()
         self.flute_spin.setRange(2.0, 150.0)
@@ -3585,7 +3653,8 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         self.a_max.setSuffix(" deg")
         self.a_max.setValue(float(getattr(obj, "AMax", 140.0)))
         self.a_limits_row, _ = ui_helpers.make_pair_row(self.a_min, "Max:", self.a_max)
-        self.adv_form.addRow("A-Axis Limits (Min):", self.a_limits_row)
+        self.tilt_limits_lbl = QtWidgets.QLabel("A-Axis Limits (Min):")
+        self.adv_form.addRow(self.tilt_limits_lbl, self.a_limits_row)
 
         adv_layout.addLayout(self.adv_form)
         adv_layout.addStretch(1)
@@ -3625,6 +3694,7 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         self.cam_focal_spin.valueChanged.connect(self._sync_widgets)
         self.col_cb.toggled.connect(self._sync_widgets)
         self.machine_mode_cb.currentIndexChanged.connect(self._sync_widgets)
+        self.rtcp_cb.toggled.connect(self._sync_widgets)
         self.polar_cb.toggled.connect(self._sync_widgets)
         self.polar_count_spin.valueChanged.connect(self._sync_widgets)
         self.polar_span_spin.valueChanged.connect(self._sync_widgets)
@@ -3663,12 +3733,7 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
             a_min=self.a_min.value(),
             a_max=self.a_max.value(),
         )
-        if m_mode == "4Axis_A_X":
-            ang_txt = f"A={a_s:.1f} deg"
-        elif m_mode == "4Axis_B_Y":
-            ang_txt = f"B={b_s:.1f} deg"
-        else:
-            ang_txt = f"A={a_s:.1f} deg, C={c_s:.1f} deg"
+        ang_txt = kinematics.format_angle_readable(a_s, b_s, c_s, machine_mode=m_mode)
         f_dist = self.cam_focal_spin.value()
         if f_dist > 1e-3:
             f_txt = f"Focus +{f_dist:.1f} mm (Inward)"
@@ -3706,8 +3771,12 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
 
         ui_helpers.set_form_row_visible(self.adv_form, self.flute_spin, self.col_cb.isChecked())
         m_mode = self.machine_mode_cb.currentData() or "5Axis_AC"
-        is_5ax = (m_mode == "5Axis_AC")
+        is_5ax = kinematics.is_5axis_mode(m_mode)
         ui_helpers.set_form_row_visible(self.adv_form, self.a_limits_row, is_5ax)
+        self.tilt_limits_lbl.setText(f"{kinematics.get_tilt_limit_label(m_mode)} Limits (Min):")
+        rtcp_on = self.rtcp_cb.isChecked()
+        self.p_in.setEnabled(not rtcp_on)
+        self.lin_tol_spin.setEnabled(not rtcp_on)
         if is_cam_tm:
             self._update_camera_readout(m_mode)
 
@@ -3801,6 +3870,7 @@ class Surface5XDialog(QtWidgets.QDialog if QtWidgets else object):
         self.obj.PolarCount = self.polar_count_spin.value()
         self.obj.PolarSpan = self.polar_span_spin.value()
         self.obj.MachineMode = self.machine_mode_cb.currentData() or "5Axis_AC"
+        self.obj.UseRTCP = self.rtcp_cb.isChecked()
         self.obj.PivotLength = self.p_in.value()
         self.obj.AMin = self.a_min.value()
         self.obj.AMax = self.a_max.value()

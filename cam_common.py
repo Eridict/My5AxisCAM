@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""My5AxisCAM v2.6.2 Shared CAM Helpers, Multi-Job Resolution, Spatial Grids & Full Job.Model Obstacle Builder.
+"""My5AxisCAM v2.6.2_Universal Shared CAM Helpers, Multi-Job Resolution, Spatial Grids & Full Job.Model Obstacle Builder.
 
 Consolidates shared FreeCAD utilities across Swarf, 3+2/3+1 Positional, 3D Ball Surface,
 Commands, UI Helpers, and Simulator so there are zero cross-module helper duplicates:
@@ -482,28 +482,37 @@ def compute_stock_swing_clearance(stock_corners, pivot_len=0.0, margin=5.0, min_
     return max(float(min_clearance), max_r - p_len + float(margin))
 
 
-def compute_tilted_stock_zmax(stock_corners, a_deg, b_deg, c_deg, pivot_len=0.0, machine_mode="5Axis_AC"):
-    """Return max machine-space Z of Job.Stock at rotary pose (a_deg, b_deg, c_deg), or None."""
+def compute_tilted_stock_zmax(
+    stock_corners, a_deg, b_deg, c_deg, pivot_len=0.0, machine_mode="5Axis_AC", use_rtcp=False
+):
+    """Return max machine-space (or part-space if use_rtcp) Z of Job.Stock at rotary pose, or None."""
     if not stock_corners:
         return None
     max_z = -1e9
     for c in stock_corners:
         x, y, z = kinematics._to_xyz(c)
-        if machine_mode == "4Axis_A_X":
-            _, _, mz = kinematics.rotary_4axis_transform(
-                a_deg, x, y, z, rotary_axis="X", pivot_len=pivot_len
-            )
-        elif machine_mode == "4Axis_B_Y":
-            _, _, mz = kinematics.rotary_4axis_transform(
-                b_deg, x, y, z, rotary_axis="Y", pivot_len=pivot_len
-            )
-        else:
-            _, _, mz = kinematics.head_head_transform(
-                a_deg, c_deg, x, y, z, pivot_len=pivot_len
-            )
+        _, _, mz = kinematics.forward_machine_transform(
+            a_deg, b_deg, c_deg, x, y, z,
+            pivot_len=pivot_len, machine_mode=machine_mode, use_rtcp=use_rtcp,
+        )
         if mz > max_z:
             max_z = mz
     return max_z
+
+
+def compute_along_axis_clear_distance(p_tip, v_axis, stock_corners, margin=3.0, min_pull=4.0):
+    """Return distance along +v_axis from p_tip needed to clear all Job.Stock corners by margin."""
+    pull = float(min_pull)
+    if not stock_corners:
+        return pull
+    px, py, pz = kinematics._to_xyz(p_tip)
+    vx, vy, vz = kinematics._v_norm(kinematics._to_xyz(v_axis))
+    for c in stock_corners:
+        cx, cy, cz = kinematics._to_xyz(c)
+        d = (cx - px) * vx + (cy - py) * vy + (cz - pz) * vz + float(margin)
+        if d > pull:
+            pull = d
+    return pull
 
 
 def build_obstacle_cache_signature(targets, parent_job=None, extra_key=None):

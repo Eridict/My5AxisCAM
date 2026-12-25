@@ -6,8 +6,8 @@ import FreeCADGui as Gui
 class My5AxisCAMWorkbench(Gui.Workbench):
     MenuText = "My 5-Axis CAM"
     ToolTip = (
-        "My5AxisCAM v2.6.2 — 4/5-Axis Side-Wall Milling (Swarf), 3+2/3+1 Indexed Milling, "
-        "Experimental 3D Ball Surfacing, and Real-Time Voxel Simulator"
+        "My5AxisCAM — Universal 4/5-Axis Side-Wall Milling (Swarf), 3+2/3+1 Indexed Milling, "
+        "Experimental 3D Ball Surfacing, and Real-Time SDF Simulator"
     )
 
     def GetClassName(self):
@@ -111,9 +111,11 @@ def _install_cam_toolbar_injector():
                 icon = QtGui.QIcon(ipath) if (ipath and os.path.exists(ipath)) else QtGui.QIcon()
                 act = QtGui.QAction(icon, label, tb)
                 act.setToolTip(tip)
+
                 def _run_cmd(checked=False, c=cmd_name):
                     import my5axiscam_commands  # noqa: F401
                     Gui.runCommand(c)
+
                 act.triggered.connect(_run_cmd)
                 tb.addAction(act)
 
@@ -146,3 +148,9 @@ try:
     _install_cam_toolbar_injector()
 except Exception as _exc:
     App.Console.PrintWarning(f"[My5AxisCAM] Could not attach embedded CAM toolbar: {_exc}\n")
+
+try:
+    import path_preview_overlay
+    path_preview_overlay.install_preview_observer()
+except Exception as _exc:
+    App.Console.PrintWarning(f"[My5AxisCAM] Could not attach part-space path preview overlay: {_exc}\n")
